@@ -5,6 +5,9 @@
 //// exactly one signed commit, and either all of it happens or none of it.
 //// The store keeps the current state only: blocks that the new commit no
 //// longer reaches are removed in the same transaction.
+////
+//// Each commit also appends its event to the event log (`rookery/events`)
+//// in that transaction, so the streams see every commit exactly once.
 
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
@@ -16,6 +19,7 @@ import rookery/car
 import rookery/cbor
 import rookery/cid.{type Cid}
 import rookery/commit
+import rookery/events
 import rookery/keys
 import rookery/mst
 import rookery/tid
@@ -87,7 +91,8 @@ pub fn open(path: String) -> Result(Connection, Error) {
     conn,
     "pragma journal_mode = wal; pragma busy_timeout = 5000;",
   ))
-  use _ <- result.map(exec(conn, schema))
+  use _ <- result.try(exec(conn, schema))
+  use _ <- result.map(exec(conn, events.schema))
   conn
 }
 
@@ -111,7 +116,7 @@ pub fn create(
   )
   let blocks = [#(signed.cid, signed.block), ..tree.blocks]
   use _ <- result.try(put_blocks(conn, did, blocks))
-  use _ <- result.map(
+  use _ <- result.try(
     run(conn, "insert into repos (did, head, rev, data) values (?, ?, ?, ?)", [
       sqlight.text(did),
       sqlight.text(cid.to_string(signed.cid)),
@@ -119,7 +124,10 @@ pub fn create(
       sqlight.text(cid.to_string(tree.root)),
     ]),
   )
-  Applied(Head(did:, commit: signed.cid, rev:, data: tree.root), blocks)
+  let applied =
+    Applied(Head(did:, commit: signed.cid, rev:, data: tree.root), blocks)
+  use _ <- result.map(log(conn, applied, None, [], micros))
+  applied
 }
 
 /// Applies a batch of writes as one commit.
@@ -187,7 +195,7 @@ pub fn apply(
       },
     ),
   )
-  use _ <- result.map(
+  use _ <- result.try(
     run(conn, "update repos set head = ?, rev = ?, data = ? where did = ?", [
       sqlight.text(cid.to_string(signed.cid)),
       sqlight.text(rev),
@@ -195,7 +203,65 @@ pub fn apply(
       sqlight.text(did),
     ]),
   )
-  Applied(Head(did:, commit: signed.cid, rev:, data: new_tree.root), blocks)
+  let applied =
+    Applied(Head(did:, commit: signed.cid, rev:, data: new_tree.root), blocks)
+  use _ <- result.map(log(
+    conn,
+    applied,
+    Some(before),
+    operations(writes, old, new),
+    micros,
+  ))
+  applied
+}
+
+/// Appends the commit's event to the log.
+fn log(
+  conn: Connection,
+  applied: Applied,
+  before: Option(Head),
+  ops: List(events.Op),
+  micros: Int,
+) -> Result(Nil, Error) {
+  use blocks <- result.try(
+    car.encode(root: applied.head.commit, blocks: applied.blocks)
+    |> result.map_error(Encoding),
+  )
+  let body =
+    events.Commit(
+      commit: applied.head.commit,
+      rev: applied.head.rev,
+      since: option.map(before, fn(head) { head.rev }),
+      ops:,
+      blocks:,
+      prev_data: option.map(before, fn(head) { head.data }),
+    )
+  events.append(conn, did: applied.head.did, body:, now: micros)
+  |> result.map_error(Database)
+  |> result.replace(Nil)
+}
+
+/// What a batch did to each path it touched, in the order it first touched
+/// them. A path created and deleted in the same batch did nothing.
+fn operations(
+  writes: List(Write),
+  old: Dict(String, Cid),
+  new: Dict(String, Cid),
+) -> List(events.Op) {
+  writes
+  |> list.map(fn(write) { write.collection <> "/" <> write.rkey })
+  |> list.unique
+  |> list.filter_map(fn(path) {
+    case dict.get(old, path), dict.get(new, path) {
+      Error(Nil), Ok(now) ->
+        Ok(events.Op(events.Create, path, cid: Some(now), prev: None))
+      Ok(was), Ok(now) ->
+        Ok(events.Op(events.Update, path, cid: Some(now), prev: Some(was)))
+      Ok(was), Error(Nil) ->
+        Ok(events.Op(events.Delete, path, cid: None, prev: Some(was)))
+      Error(Nil), Error(Nil) -> Error(Nil)
+    }
+  })
 }
 
 /// One write against the index in memory. Gives the new index and the

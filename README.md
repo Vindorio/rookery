@@ -14,13 +14,13 @@ owns and can take elsewhere.
 |---|---|
 | Signed repositories (DAG-CBOR, CIDs, the MST, commits, CAR export) | built and tested |
 | Accounts and identity (`did:plc`, handles, email and password) | planned |
-| Record and sync endpoints, event streams | planned |
+| Record and sync endpoints, event streams | reads, sync, `subscribeRepos` and a Jetstream-shaped stream built and tested; writes next |
 | Sign-in for apps (OAuth with PAR, PKCE and DPoP) | planned |
 
 ## Development
 
 ```sh
-gleam test   # 38 tests, about a minute: one of them makes 1,000 random commits
+gleam test   # 66 tests, under a minute and a half: one of them makes 1,000 random commits
 ```
 
 Erlang/OTP 27 or newer. Signing and hashing use Erlang's `crypto`; the one native

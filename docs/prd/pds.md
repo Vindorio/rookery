@@ -93,6 +93,23 @@ salted PBKDF2-SHA256 password hash; signing keys sealed with AES-256-GCM; handle
 `describeRepo`; `getRepo`, `getLatestCommit`, `listRepos`, `listReposByCollection`; the event
 log and `com.atproto.sync.subscribeRepos`; a Jetstream-shaped JSON stream of the same events.
 
+**Result (2026-12-12): reads, sync and both streams built; writes and `describeRepo` come after
+the accounts merge** (they need sessions and handles). `gleam test`, 66 tests, about 80 seconds.
+
+- `getRecord`, `listRecords` (rkey descending, `reverse=true` ascending), `getRepo`,
+  `getLatestCommit`, `listRepos`, `listReposByCollection`. `repo` takes a DID until handle
+  lookup arrives with epic 2. The CAR from `getRepo` passes `atproto_repo`'s verification.
+- `rookery/events`: an append-only log written in the same transaction as each commit, so one
+  commit is one event and a failed batch is none. `seq` is the firehose cursor; `time_us`
+  always goes up, one microsecond per operation, and is the Jetstream cursor.
+- `subscribeRepos` sends `#commit` frames (and `#identity`, `#account` once accounts append
+  them); a cursor past the newest event gets `FutureCursor` and the connection closes.
+- `GET /subscribe` sends Jetstream's JSON with `wantedCollections` (also `prefix.*`),
+  `wantedDids` and `cursor`. Vindor's own Jetstream decoder parses it unchanged.
+- Each subscriber reads the log on its own SQLite connection every 100 ms; a write reaches
+  both streams well within a second, and a client that reconnects with its last cursor gets
+  every later event once.
+
 ### 4. Sign-in for apps
 
 The OAuth provider: metadata documents, client metadata fetch, PAR, an authorize page with

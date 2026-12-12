@@ -72,7 +72,7 @@ pub fn open(config: Config) -> Result(Context, String) {
   use db <- result.try(
     repo.open(path) |> result.replace_error("could not open " <> path),
   )
-  Ok(Context(config:, db:))
+  Ok(Context(config:, db:, db_path: path))
 }
 
 fn stop(message: String) -> a {

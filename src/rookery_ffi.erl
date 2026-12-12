@@ -1,9 +1,10 @@
 -module(rookery_ffi).
 
 %% The few things rookery needs from Erlang directly: the clock, and elliptic
-%% curve signatures in the form atproto wants (64 bytes, r then s, low s).
+%% curve signatures in the form atproto wants (64 bytes, r then s, low s),
+%% and the time in the form atproto writes it.
 
--export([now_micros/0, generate_key/1, public_key/2, sign/3, verify/4]).
+-export([now_micros/0, datetime/1, generate_key/1, public_key/2, sign/3, verify/4]).
 
 now_micros() -> os:system_time(microsecond).
 
@@ -121,3 +122,12 @@ der_integer(Number) ->
         Low -> Low
     end,
     <<16#02, (byte_size(Bytes)), Bytes/binary>>.
+
+%% --- time -------------------------------------------------------------------
+
+%% An instant in RFC 3339 with milliseconds and a Z, as atproto writes it.
+datetime(Micros) ->
+    Text = calendar:system_time_to_rfc3339(
+        Micros div 1000, [{unit, millisecond}, {offset, "Z"}]
+    ),
+    unicode:characters_to_binary(Text).

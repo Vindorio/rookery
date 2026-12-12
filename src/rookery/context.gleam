@@ -8,5 +8,12 @@ import rookery/config.{type Config}
 import sqlight.{type Connection}
 
 pub type Context {
-  Context(config: Config, db: Connection)
+  Context(
+    config: Config,
+    db: Connection,
+    /// The SQLite file `db` is open on. The streams (T376) read the event
+    /// log on connections of their own, so they never see a write that is
+    /// still in progress on `db`.
+    db_path: String,
+  )
 }
