@@ -1,6 +1,6 @@
 # Rookery: an account server for Vindor's own network
 
-**Status:** epics 1, 2 and 3 built (2026-12-12); epic 4 (sign-in for apps) is next · **Epics:** tsk `T374` to `T378`, thread
+**Status:** epics 1 to 4 built (2026-12-12); epic 5 (Vindor switches, in the Vindor repo) is next · **Epics:** tsk `T374` to `T378`, thread
 `rookery` · **Supersedes:** the entity-only scope in `docs/plan.md` and in vindor-atproto's
 `docs/prd/entities.md` ("no logins")
 
@@ -38,7 +38,7 @@ rookery, and its records live in a signed repository that it owns.
 | 1 | Rookery holds signed repositories | `T374` | built 2026-12-12, in review |
 | 2 | A business can create an account | `T375` | built 2026-12-12, in review |
 | 3 | Records go in and come out | `T376` | built 2026-12-12, in review |
-| 4 | Apps sign in with a rookery account | `T377` | planned |
+| 4 | Apps sign in with a rookery account | `T377` | built 2026-12-12, in review |
 | 5 | Vindor runs on its own network (in the Vindor repo) | `T378` | planned |
 
 ### 1. Signed repositories
@@ -111,7 +111,7 @@ one; a used refresh token is refused the second time.
   they run out within two hours.
 - Email codes: ten random characters, stored as SHA-256, single use, 15 minutes. Emails go
   to `<data_dir>/outbox/` through `context.send_email`, the hook for a real email service.
-- Not done here: rate limits (epic 4), changing a handle or moving an identity, deleting an
+- Not done here: changing a handle or moving an identity, deleting an
   account.
 
 ### 3. Records and streams
@@ -151,8 +151,7 @@ Jetstream decoder) within a second of the write; another account's token gets 40
   repository's first commit, in the reference's order. The account row goes in just before, on
   its own, so two sign-ups for one handle cannot both reach the PLC directory.
 - Vindor's write requests (`vindor/atproto/repo.gleam`) are accepted as they are sent, but
-  Vindor authenticates with OAuth and DPoP, which is epic 4: until then rookery takes only its
-  own `Bearer` access tokens.
+  Vindor authenticates with OAuth and DPoP, which epic 4 added.
 - `getRecord`, `listRecords` (rkey descending, `reverse=true` ascending), `getRepo`,
   `getLatestCommit`, `listRepos`, `listReposByCollection`. The CAR from `getRepo` passes
   `atproto_repo`'s verification.
@@ -172,6 +171,58 @@ Jetstream decoder) within a second of the write; another account's token gets 40
 The OAuth provider: metadata documents, client metadata fetch, PAR, an authorize page with
 sign-in and create-account, the token endpoint (PKCE, DPoP-bound tokens, rotating refresh
 tokens, nonces), DPoP and scope checks on every write, rate limits.
+
+**Result (2026-12-12): met.** The "done when" is `done_when_test` in `test/oauth_test.gleam`.
+Vindor's own `oauth.gleam`, `dpop.gleam` and `repo.gleam` are copied unchanged into
+`test/vindor/atproto/` (only `identity.gleam` is a stand-in that finds the test server). Against
+a real rookery: PAR with PKCE and DPoP after a `use_dpop_nonce` retry; the authorize page signed
+in and approved through forms and cookies; the redirect with `code`, `state` and `iss`; the token
+exchange; a DPoP `putRecord` of `io.vindor.teaming.profile/self` (after the resource server's
+own nonce retry) that comes back from `getRecord`; a write to a collection outside the scopes
+refused with 403 `ScopeMissingError`; a refresh that rotates both tokens; and the old refresh
+token, used again, ending the session. `gleam test` runs 155 tests in about two minutes.
+
+- **Metadata** (`rookery/http/oauth`): `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-authorization-server` as the spec lists them.
+- **Clients** (`rookery/oauth/client`): the loopback `http://localhost` client id for
+  development, and `https://` client metadata documents, checked as the reference's
+  `client-manager.ts` checks them. The fetch refuses non-https URLs and IP literals, resolves the
+  host once, connects only to public addresses it checked (no DNS rebinding), reads at most
+  64 KB and gives up after 5 seconds. Only public clients (`token_endpoint_auth_method: none`)
+  are accepted; `private_key_jwt` is listed in the metadata, as the spec requires, but refused.
+- **PAR and the authorize page** (`rookery/http/authorize`, `rookery/oauth/pages`): request URIs
+  last 5 minutes and work once; a PKCE challenge cannot be reused for a day. A plain HTML page,
+  no JavaScript: sign in with email or handle, or create an account, then a consent screen that
+  says in words what the app may write. CSRF tokens bound to the browser, an `Origin` check,
+  HttpOnly SameSite=Lax cookies (Secure on https), a strict CSP and `frame-ancestors 'none'`.
+- **Tokens** (`rookery/oauth/store`): random opaque tokens, stored as SHA-256 hashes, bound to
+  the DPoP key (`cnf.jkt`). Codes last 60 seconds, access tokens 15 minutes, a session two
+  weeks (the spec's ceiling for public clients). A replayed code or refresh token ends the
+  session, as in the reference's `token-manager.ts`. Revocation at `/oauth/revoke`; a password
+  reset ends every app session.
+- **DPoP** (`rookery/oauth/dpop`, `rookery/oauth/proofs`): ES256 proofs with `htm`, `htu`,
+  `iat` within 3 minutes, `jti` used once (recorded through the writer), `ath` on resource
+  requests, and nonces made from an HMAC of the minute, valid about 3 minutes, as in the
+  reference's `dpop-nonce.ts`. The token endpoint answers 400 `use_dpop_nonce`; the resource
+  server 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"`.
+- **Scopes** (`rookery/http/caller`): record writes take rookery's own `Bearer` tokens or an
+  app's DPoP token, and an app may write only collections and actions its `repo:` scopes grant
+  (`putRecord` needs create and update, as in the reference PDS). `atproto` alone writes
+  nothing. `getSession` takes DPoP tokens and leaves out the email address.
+- **Rate limits** (`rookery/rate_limit`), counted in memory per client address and per account,
+  429 `RateLimitExceeded` with `Retry-After`:
+
+  | Action | Per address | Per account |
+  |---|---|---|
+  | Password sign-in (`createSession` and the authorize page) | 10 a minute, 100 an hour | 10 a minute, 50 an hour |
+  | Account creation | 5 a minute, 20 an hour | 5 a minute, 20 an hour, per email |
+  | Password reset request | 5 a minute, 20 an hour | 3 a minute, 10 an hour, per email |
+
+  The client address is the connection's peer, or with `ROOKERY_TRUST_PROXY=true` the last
+  `X-Forwarded-For` entry (the one Railway's proxy adds).
+- Not done here: confidential clients (`private_key_jwt`), `account:`, `blob:`, `rpc:` and
+  `identity:` scopes and permission sets (unknown scopes are dropped from the grant), and a page
+  where a member sees and ends app sessions.
 
 ### 5. Vindor switches
 
