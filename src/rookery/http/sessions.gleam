@@ -67,6 +67,30 @@ fn create_session(req: Request, ctx: Context) -> Response {
     use password <- decode.field("password", decode.string)
     decode.success(#(identifier, password))
   })
+  case check_password(ctx, identifier, given) {
+    Ok(account) -> {
+      use pair <- issue(ctx, account.did)
+      xrpc.json(
+        json.object([
+          #("email", json.string(account.email)),
+          #("emailConfirmed", json.bool(account.email_confirmed)),
+          #("active", json.bool(True)),
+          ..session_fields(ctx, account, pair)
+        ]),
+      )
+    }
+    Error(Nil) -> wrong_credentials()
+  }
+}
+
+/// The account `identifier` (an email address or a handle) names, when
+/// `given` is its password. An unknown account takes as long as a wrong
+/// password: the password is hashed anyway.
+pub fn check_password(
+  ctx: Context,
+  identifier: String,
+  given: String,
+) -> Result(Account, Nil) {
   let found = case string.contains(identifier, "@") {
     True -> accounts.by_email(ctx.db, identifier)
     False -> accounts.by_handle(ctx.db, full_handle(ctx, identifier))
@@ -74,23 +98,12 @@ fn create_session(req: Request, ctx: Context) -> Response {
   case found {
     Ok(account) ->
       case password.verify(given, account.password_hash) {
-        True -> {
-          use pair <- issue(ctx, account.did)
-          xrpc.json(
-            json.object([
-              #("email", json.string(account.email)),
-              #("emailConfirmed", json.bool(account.email_confirmed)),
-              #("active", json.bool(True)),
-              ..session_fields(ctx, account, pair)
-            ]),
-          )
-        }
-        False -> wrong_credentials()
+        True -> Ok(account)
+        False -> Error(Nil)
       }
     Error(Nil) -> {
-      // Hash anyway, so an unknown account takes as long as a wrong password.
       let _ = password.hash(given, ctx.password_iterations)
-      wrong_credentials()
+      Error(Nil)
     }
   }
 }
@@ -350,7 +363,7 @@ fn bearer(req: Request, next: fn(String) -> Response) -> Response {
 }
 
 /// A full handle from what someone typed: `acme` means `acme<domain>`.
-fn full_handle(ctx: Context, identifier: String) -> String {
+pub fn full_handle(ctx: Context, identifier: String) -> String {
   case string.contains(identifier, ".") {
     True -> identifier
     False -> string.trim(identifier) <> ctx.config.handle_domain

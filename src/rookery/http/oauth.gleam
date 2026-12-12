@@ -6,13 +6,35 @@
 //// - `GET /.well-known/oauth-authorization-server`: the endpoints and what
 ////   they support.
 ////
-//// The metadata endpoints allow any origin (CORS), as the spec asks.
+//// - `POST /oauth/par`: an app pushes its sign-in request (PAR, RFC 9126)
+////   and gets a `request_uri` for the authorize page.
+//// - `/oauth/authorize`: the page where a person signs in and approves the
+////   app (`rookery/http/authorize`).
+////
+//// These endpoints allow any origin (CORS), as the spec asks. Every answer
+//// to a request with a DPoP proof carries a fresh `DPoP-Nonce`. Errors are
+//// OAuth's: `{"error": "invalid_request", "error_description": "..."}`.
 
 import gleam/http
+import gleam/http/request
 import gleam/http/response
 import gleam/json
+import gleam/list
+import gleam/option.{None}
+import gleam/result
+import gleam/string
+import rookery/clock
 import rookery/context.{type Context}
+import rookery/http/authorize
+import rookery/oauth/client
+import rookery/oauth/dpop
+import rookery/oauth/scope
+import rookery/oauth/store
+import rookery/writer
 import wisp.{type Request, type Response}
+
+/// The prefix of every request URI rookery hands out.
+pub const request_uri_prefix = authorize.request_uri_prefix
 
 pub fn route(
   req: Request,
@@ -24,6 +46,8 @@ pub fn route(
       Ok(get(req, fn() { protected_resource(ctx) }))
     [".well-known", "oauth-authorization-server"] ->
       Ok(get(req, fn() { authorization_server(ctx) }))
+    ["oauth", "par"] -> Ok(post(req, fn() { par(req, ctx) }))
+    ["oauth", "authorize", ..] -> authorize.route(req, segments, ctx)
     _ -> Error(Nil)
   }
 }
@@ -72,7 +96,303 @@ fn authorization_server(ctx: Context) -> Response {
   |> respond(200)
 }
 
+// --- PAR -----------------------------------------------------------------------
+
+/// Checks a pushed request as the reference's `client.validateRequest` and
+/// `request-manager.ts` do, and stores it for five minutes.
+fn par(req: Request, ctx: Context) -> Response {
+  use form <- form(req, ctx)
+  use proof <- proof(req, ctx, "/oauth/par")
+  use <- refuse(
+    ctx,
+    list.key_find(form, "request") |> result.is_ok,
+    "request_not_supported",
+    "Request objects are not supported: send the parameters themselves",
+  )
+  use <- refuse(
+    ctx,
+    list.key_find(form, "client_assertion") |> result.is_ok,
+    "invalid_client",
+    "Only public clients are supported: client authentication is not",
+  )
+  use client_id <- required(ctx, form, "client_id")
+  use found <- given(
+    ctx,
+    client.find(client_id, ctx.client_fetch),
+    "invalid_client",
+  )
+  use response_type <- required(ctx, form, "response_type")
+  use <- refuse(
+    ctx,
+    response_type != "code",
+    "unsupported_response_type",
+    "response_type must be code",
+  )
+  use redirect_uri <- given(ctx, redirect_uri(found, form), "invalid_request")
+  let requested = case list.key_find(form, "scope") {
+    Ok(text) -> scope.names(text)
+    Error(Nil) -> found.scope
+  }
+  use <- refuse(
+    ctx,
+    !list.contains(requested, "atproto"),
+    "invalid_scope",
+    "The atproto scope is required",
+  )
+  use <- refuse(
+    ctx,
+    !list.all(requested, list.contains(found.scope, _)),
+    "invalid_scope",
+    "A scope asked for is not declared in the client metadata",
+  )
+  use state <- required(ctx, form, "state")
+  use challenge <- required(ctx, form, "code_challenge")
+  use <- refuse(
+    ctx,
+    list.key_find(form, "code_challenge_method") != Ok("S256"),
+    "invalid_request",
+    "code_challenge_method must be S256",
+  )
+  use <- refuse(
+    ctx,
+    !is_challenge(challenge),
+    "invalid_request",
+    "code_challenge is not an S256 challenge",
+  )
+  let now = now()
+  let request =
+    store.Request(
+      id: store.request_id(),
+      client_id:,
+      redirect_uri:,
+      scope: string.join(scope.grant(requested), " "),
+      state:,
+      code_challenge: challenge,
+      dpop_jkt: proof.jkt,
+      login_hint: list.key_find(form, "login_hint")
+        |> result.map(string.trim)
+        |> option.from_result,
+      device: None,
+      expires_at: now + store.request_lifetime,
+    )
+  case
+    writer.transaction(ctx.writer, fn(conn) {
+      store.add_request(conn, request, now)
+    })
+  {
+    Ok(Nil) ->
+      json.object([
+        #("request_uri", json.string(request_uri_prefix <> request.id)),
+        #("expires_in", json.int(store.request_lifetime)),
+      ])
+      |> answer(ctx, 201)
+    Error(store.ChallengeReused) ->
+      oauth_error(
+        ctx,
+        400,
+        "invalid_request",
+        "This code_challenge was used before",
+      )
+    Error(store.Failed(_)) -> server_error(ctx, "could not store a request")
+  }
+}
+
+/// The `redirect_uri` a request names, or the client's only one.
+fn redirect_uri(
+  found: client.Client,
+  form: List(#(String, String)),
+) -> Result(String, String) {
+  case list.key_find(form, "redirect_uri"), found.redirect_uris {
+    Ok(uri), _ ->
+      case client.allows_redirect(found, uri) {
+        True -> Ok(uri)
+        False -> Error("redirect_uri is not one the client declared")
+      }
+    Error(Nil), [only] -> Ok(only)
+    Error(Nil), _ -> Error("redirect_uri is required")
+  }
+}
+
+/// An S256 challenge: the 43 base64url characters of a SHA-256.
+fn is_challenge(text: String) -> Bool {
+  string.length(text) == 43
+  && list.all(string.to_graphemes(text), fn(c) {
+    string.contains(
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+      c,
+    )
+  })
+}
+
+// --- DPoP ------------------------------------------------------------------------
+
+pub fn nonces(ctx: Context) -> dpop.Nonces {
+  dpop.nonces(ctx.config.secret)
+}
+
+/// The request's DPoP proof, checked, with its `jti` recorded so it works
+/// once. `path` is the endpoint's path on this server.
+fn proof(
+  req: Request,
+  ctx: Context,
+  path: String,
+  next: fn(dpop.Proof) -> Response,
+) -> Response {
+  case request.get_header(req, "dpop") {
+    Error(Nil) ->
+      oauth_error(ctx, 400, "invalid_dpop_proof", "DPoP proof required")
+    Ok(header) ->
+      case
+        check_proof(
+          ctx,
+          header,
+          method: http.method_to_string(req.method) |> string.uppercase,
+          path:,
+          access_token: None,
+        )
+      {
+        Ok(proof) -> next(proof)
+        Error(dpop.NonceNeeded(message)) ->
+          oauth_error(ctx, 400, "use_dpop_nonce", message)
+        Error(dpop.Invalid(message)) ->
+          oauth_error(ctx, 400, "invalid_dpop_proof", message)
+      }
+  }
+}
+
+/// Checks a DPoP proof for a request to `path` on this server, and records
+/// its `jti`: a proof seen before is refused.
+pub fn check_proof(
+  ctx: Context,
+  header: String,
+  method method: String,
+  path path: String,
+  access_token access_token: option.Option(String),
+) -> Result(dpop.Proof, dpop.Problem) {
+  let now = now()
+  use proof <- result.try(dpop.check(
+    header,
+    method:,
+    url: ctx.config.public_url <> path,
+    access_token:,
+    nonces: nonces(ctx),
+    now:,
+  ))
+  // A jti is remembered for as long as its proof could be accepted.
+  let until = proof.iat + dpop.max_age + 1
+  case
+    writer.write(ctx.writer, fn(conn) {
+      store.use_jti(conn, proof.jti, until, now)
+    })
+  {
+    Ok(Nil) -> Ok(proof)
+    Error(Nil) -> Error(dpop.Invalid("DPoP proof replayed"))
+  }
+}
+
 // --- helpers -----------------------------------------------------------------
+
+/// A JSON answer with the headers every OAuth answer has.
+fn answer(body: json.Json, ctx: Context, status: Int) -> Response {
+  wisp.json_response(json.to_string(body), status)
+  |> oauth_headers(ctx)
+}
+
+/// `Cache-Control: no-store`, CORS, and a fresh DPoP nonce.
+pub fn oauth_headers(response: Response, ctx: Context) -> Response {
+  response
+  |> cors
+  |> response.set_header("cache-control", "no-store")
+  |> response.set_header("dpop-nonce", dpop.nonce(nonces(ctx), now()))
+}
+
+pub fn oauth_error(
+  ctx: Context,
+  status: Int,
+  error: String,
+  description: String,
+) -> Response {
+  json.object([
+    #("error", json.string(error)),
+    #("error_description", json.string(description)),
+  ])
+  |> answer(ctx, status)
+}
+
+fn server_error(ctx: Context, message: String) -> Response {
+  wisp.log_error(message)
+  oauth_error(ctx, 500, "server_error", "Something went wrong on the server")
+}
+
+/// The form fields of a POST, as `application/x-www-form-urlencoded`.
+fn form(
+  req: Request,
+  ctx: Context,
+  next: fn(List(#(String, String))) -> Response,
+) -> Response {
+  case request.get_header(req, "content-type") {
+    Ok("application/x-www-form-urlencoded" <> _) -> {
+      use data <- wisp.require_form(req)
+      next(data.values)
+    }
+    _ ->
+      oauth_error(
+        ctx,
+        400,
+        "invalid_request",
+        "The body must be application/x-www-form-urlencoded",
+      )
+  }
+}
+
+fn required(
+  ctx: Context,
+  form: List(#(String, String)),
+  name: String,
+  next: fn(String) -> Response,
+) -> Response {
+  case list.key_find(form, name) {
+    Ok(value) if value != "" -> next(value)
+    _ -> oauth_error(ctx, 400, "invalid_request", "Missing " <> name)
+  }
+}
+
+fn given(
+  ctx: Context,
+  outcome: Result(a, String),
+  error: String,
+  next: fn(a) -> Response,
+) -> Response {
+  case outcome {
+    Ok(value) -> next(value)
+    Error(message) -> oauth_error(ctx, 400, error, message)
+  }
+}
+
+fn refuse(
+  ctx: Context,
+  condition: Bool,
+  error: String,
+  description: String,
+  next: fn() -> Response,
+) -> Response {
+  case condition {
+    True -> oauth_error(ctx, 400, error, description)
+    False -> next()
+  }
+}
+
+fn now() -> Int {
+  clock.now_micros() / 1_000_000
+}
+
+fn post(req: Request, next: fn() -> Response) -> Response {
+  case req.method {
+    http.Post -> next()
+    http.Options -> preflight()
+    _ -> wisp.method_not_allowed([http.Post])
+  }
+}
 
 fn respond(body: json.Json, status: Int) -> Response {
   wisp.json_response(json.to_string(body), status)

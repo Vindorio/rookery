@@ -3,7 +3,8 @@
 //// - `context()` gives a fresh context on a temporary data folder, for
 ////   calling `router.handle` with `wisp/simulate` requests.
 //// - `serve(fn(base_url) { ... })` starts a real server on a free port, for
-////   tests that need a socket (WebSockets, real HTTP clients).
+////   tests that need a socket (WebSockets, real HTTP clients);
+////   `serve_public` also makes that address the server's public URL.
 //// - `write(ctx, fn(conn) { ... })` writes through the context's writer:
 ////   `ctx.db` refuses writes.
 ////
@@ -61,6 +62,20 @@ pub fn serve_with(config: Config, run: fn(String, Context) -> a) -> a {
   let assert Ok(port) = process.receive(ports, 5000)
   run("http://127.0.0.1:" <> int.to_string(port), ctx)
 }
+
+/// `serve` with a public URL that is the server's real address
+/// (`http://127.0.0.1:<port>`), as an app must see it: OAuth checks the
+/// issuer and each DPoP proof's URL against the public URL.
+pub fn serve_public(run: fn(String, Context) -> a) -> a {
+  let port = free_port()
+  let base = "http://127.0.0.1:" <> int.to_string(port)
+  serve_with(Config(..config(), public_url: base, port:), fn(_, ctx) {
+    run(base, ctx)
+  })
+}
+
+@external(erlang, "support_ffi", "free_port")
+fn free_port() -> Int
 
 /// A connection of the test's own that may write, for tests that work
 /// below the HTTP layer while nothing else writes.

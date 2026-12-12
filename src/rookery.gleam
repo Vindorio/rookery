@@ -17,6 +17,7 @@ import rookery/config.{type Config}
 import rookery/context.{type Context, Context}
 import rookery/http/streams
 import rookery/oauth/client
+import rookery/oauth/store as oauth_store
 import rookery/outbox
 import rookery/password
 import rookery/repo
@@ -91,6 +92,10 @@ pub fn open(config: Config) -> Result(Context, String) {
     repo.open(path) |> result.replace_error("could not open " <> path),
   )
   use _ <- result.try(accounts.setup(conn))
+  use _ <- result.try(
+    oauth_store.setup(conn)
+    |> result.replace_error("could not make the sign-in tables"),
+  )
   use rotation_key <- result.try(server_key.rotation_key(
     conn,
     vault.from_secret(config.secret),

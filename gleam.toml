@@ -21,3 +21,5 @@ gleam_httpc = ">= 5.0.0 and < 6.0.0"
 gleeunit = ">= 1.0.0 and < 2.0.0"
 atproto_repo = ">= 0.1.0 and < 1.0.0"
 stratus = ">= 3.0.0 and < 4.0.0"
+# For the copy of Vindor's OAuth client in test/vindor/atproto/.
+gleam_time = ">= 1.11.0 and < 2.0.0"
