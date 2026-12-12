@@ -1,6 +1,6 @@
 # Rookery: an account server for Vindor's own network
 
-**Status:** epic 1 in progress (started 2026-12-12) · **Epics:** tsk `T374` to `T378`, thread
+**Status:** epic 1 built and tested (2026-12-12); epic 2 is next · **Epics:** tsk `T374` to `T378`, thread
 `rookery` · **Supersedes:** the entity-only scope in `docs/plan.md` and in vindor-atproto's
 `docs/prd/entities.md` ("no logins")
 
@@ -35,7 +35,7 @@ rookery, and its records live in a signed repository that it owns.
 
 | # | Epic | tsk | State |
 |---|---|---|---|
-| 1 | Rookery holds signed repositories | `T374` | in progress |
+| 1 | Rookery holds signed repositories | `T374` | built 2026-12-12, in review |
 | 2 | A business can create an account | `T375` | planned |
 | 3 | Records go in and come out | `T376` | planned |
 | 4 | Apps sign in with a rookery account | `T377` | planned |
@@ -53,7 +53,9 @@ The data layer, with no server.
   rookery rebuilds it from the record index on each write and never edits it in place. A
   business's repository holds tens of records, and unchanged nodes keep their CID.
 - `rookery/commit`: signed commits (version 3).
-- `rookery/store`, `rookery/car`: the SQLite block store and CAR export.
+- `rookery/repo`, `rookery/car`: repositories in one SQLite file, and CAR export. A batch of
+  writes is one commit and one transaction. The store keeps the current state only: blocks
+  the new commit no longer reaches are removed with it.
 
 **Checked from outside.** `atproto_repo` 0.1.0 (Hex, MIT, a different author) was evaluated
 on 2026-12-12. It reads CAR files, encodes and decodes DAG-CBOR, and verifies one record's
@@ -65,6 +67,18 @@ pass its verification.
 **Done when:** a repository built by rookery, exported as a CAR file, passes
 `atproto_repo`'s verification (commit signature and every record's inclusion proof) after
 1,000 random writes and deletes.
+
+**Result (2026-12-12): met.** `gleam test`, 38 tests, about 70 seconds.
+
+- 1,000 random batches of creates, updates and deletes. At every hundredth, `atproto_repo`
+  checks the signature and the path to every record, deleted records are not found, and
+  the store holds exactly the blocks the export holds.
+- The tree gives the root CIDs of the reference implementation's own test trees (empty,
+  one path, two layers, a layer with no paths, a top layer that goes away).
+- Rookery's DAG-CBOR bytes equal `atproto_repo`'s for 300 random values, and
+  `atproto_repo` accepts rookery's keys and signatures on both curves.
+- Not checked yet: a tool outside the BEAM (Bluesky's `goat`), which needs the HTTP
+  endpoints of epics 2 and 3.
 
 ### 2. Accounts and identity
 

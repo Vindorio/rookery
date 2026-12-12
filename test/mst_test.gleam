@@ -1,3 +1,4 @@
+import atproto_repo/cid as their_cid
 import atproto_repo/key as their_key
 import atproto_repo/proof
 import dice
@@ -173,8 +174,7 @@ pub fn the_outside_library_finds_every_record_in_a_signed_repository_test() {
     let assert Ok(found) =
       proof.verify_record(car: file, did:, collection:, rkey:, key: public)
     assert found.commit_rev == rev
-    assert bit_array.base16_encode(their_cid_bytes(found))
-      == bit_array.base16_encode(cid.to_bytes(entry.1))
+    assert their_cid.to_bytes(found.record_cid) == cid.to_bytes(entry.1)
   })
   // A record that is not there, another repository's DID, another key.
   assert proof.verify_record(
@@ -202,13 +202,6 @@ pub fn the_outside_library_finds_every_record_in_a_signed_repository_test() {
   let assert Error(proof.BadSignature(_)) =
     proof.verify_record(car: file, did:, collection:, rkey:, key: stranger)
 }
-
-fn their_cid_bytes(found: proof.VerifiedRecord) -> BitArray {
-  their_cid_to_bytes(found.record_cid)
-}
-
-@external(erlang, "atproto_repo@cid", "to_bytes")
-fn their_cid_to_bytes(cid: a) -> BitArray
 
 pub fn our_own_check_of_a_commit_agrees_test() {
   let key = keys.generate(keys.Secp256k1)
