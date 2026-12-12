@@ -22,6 +22,7 @@ import rookery/handle
 import rookery/http/sessions
 import rookery/plc
 import rookery/plc_standin
+import rookery/rate_limit
 import rookery/writer
 import rookery/xrpc
 import wisp.{type Request, type Response}
@@ -106,6 +107,12 @@ fn create_account(req: Request, ctx: Context) -> Response {
     use password <- decode.field("password", decode.string)
     decode.success(accounts.NewAccount(email:, handle:, password:))
   })
+  use <- sessions.limited(
+    req,
+    ctx,
+    rate_limit.CreateAccount,
+    accounts.normalize_email(new.email),
+  )
   case accounts.create(ctx, new, clock.now_micros()) {
     Ok(account) -> sessions.signed_in(ctx, account)
     Error(error) -> create_error(error)

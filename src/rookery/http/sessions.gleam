@@ -24,6 +24,7 @@ import rookery/http/caller
 import rookery/oauth/store as oauth_store
 import rookery/outbox
 import rookery/password
+import rookery/rate_limit
 import rookery/sessions as tokens
 import rookery/writer
 import rookery/xrpc
@@ -68,6 +69,7 @@ fn create_session(req: Request, ctx: Context) -> Response {
     use password <- decode.field("password", decode.string)
     decode.success(#(identifier, password))
   })
+  use <- limited(req, ctx, rate_limit.SignIn, sign_in_key(ctx, identifier))
   case check_password(ctx, identifier, given) {
     Ok(account) -> {
       use pair <- issue(ctx, account.did)
@@ -81,6 +83,42 @@ fn create_session(req: Request, ctx: Context) -> Response {
       )
     }
     Error(Nil) -> wrong_credentials()
+  }
+}
+
+/// 429 `RateLimitExceeded` when this attempt is over a limit
+/// (`rookery/rate_limit`), for the client's address or for `account`.
+pub fn limited(
+  req: Request,
+  ctx: Context,
+  action: rate_limit.Action,
+  account: String,
+  next: fn() -> Response,
+) -> Response {
+  case
+    rate_limit.hit(
+      ctx.limiter,
+      action,
+      ip: rate_limit.client_ip(req),
+      account:,
+      now: now(),
+    )
+  {
+    Ok(Nil) -> next()
+    Error(wait) -> xrpc.rate_limited(wait)
+  }
+}
+
+/// Which account a sign-in attempt counts against: the account's DID when
+/// `identifier` names one, so its email and its handle share one count.
+pub fn sign_in_key(ctx: Context, identifier: String) -> String {
+  let found = case string.contains(identifier, "@") {
+    True -> accounts.by_email(ctx.db, identifier)
+    False -> accounts.by_handle(ctx.db, full_handle(ctx, identifier))
+  }
+  case found {
+    Ok(account) -> account.did
+    Error(Nil) -> string.lowercase(string.trim(identifier))
   }
 }
 
@@ -227,6 +265,12 @@ fn confirm_email(req: Request, ctx: Context) -> Response {
 /// Always 200, so the answer does not tell whether an address has an account.
 fn request_password_reset(req: Request, ctx: Context) -> Response {
   use email <- xrpc.body(req, decode.at(["email"], decode.string))
+  use <- limited(
+    req,
+    ctx,
+    rate_limit.PasswordReset,
+    accounts.normalize_email(email),
+  )
   case accounts.by_email(ctx.db, email) {
     Ok(account) ->
       case new_code(ctx, account.did, email_codes.ResetPassword) {

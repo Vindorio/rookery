@@ -10,6 +10,7 @@
 //// | `ROOKERY_SECRET_KEY` | none | Seals signing keys and signs tokens. Required unless the public URL is local |
 //// | `ROOKERY_HANDLE_DOMAIN` | `.vindor.test` | Handles are `<name><domain>` |
 //// | `ROOKERY_PLC_URL` | none: the stand-in | The PLC directory. Unset means the in-process stand-in, so nothing reaches the public directory |
+//// | `ROOKERY_TRUST_PROXY` | `false` | `true` behind one reverse proxy (Railway): a client's address is the last `X-Forwarded-For` entry, for rate limits |
 
 import gleam/int
 import gleam/result
@@ -34,6 +35,9 @@ pub type Config {
     secret: String,
     handle_domain: String,
     plc: Plc,
+    /// A reverse proxy in front adds the client's address to
+    /// `X-Forwarded-For`; without one, that header is the client's to forge.
+    trust_proxy: Bool,
   )
 }
 
@@ -78,20 +82,19 @@ pub fn from_env(env: Env) -> Result(Config, String) {
     True -> domain
     False -> "." <> domain
   }
-  Ok(
-    Config(
-      public_url:,
-      host:,
-      port:,
-      data_dir: setting(env, "ROOKERY_DATA") |> result.unwrap("data"),
-      secret:,
-      handle_domain: string.lowercase(domain),
-      plc: case setting(env, "ROOKERY_PLC_URL") {
-        Ok(url) -> Directory(trim_slash(url))
-        Error(Nil) -> StandIn
-      },
-    ),
-  )
+  Ok(Config(
+    public_url:,
+    host:,
+    port:,
+    data_dir: setting(env, "ROOKERY_DATA") |> result.unwrap("data"),
+    secret:,
+    handle_domain: string.lowercase(domain),
+    plc: case setting(env, "ROOKERY_PLC_URL") {
+      Ok(url) -> Directory(trim_slash(url))
+      Error(Nil) -> StandIn
+    },
+    trust_proxy: setting(env, "ROOKERY_TRUST_PROXY") == Ok("true"),
+  ))
 }
 
 /// The server's hostname, from its public URL: `localhost`, `pds.vindor.io`.
@@ -112,7 +115,7 @@ pub fn hostname(config: Config) -> String {
 }
 
 pub fn is_local(url: String) -> Bool {
-  let config = Config(url, "", 0, "", "", "", StandIn)
+  let config = Config(url, "", 0, "", "", "", StandIn, False)
   let host = hostname(config)
   host == "localhost"
   || host == "127.0.0.1"

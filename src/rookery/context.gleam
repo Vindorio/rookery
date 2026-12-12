@@ -8,6 +8,7 @@ import rookery/config.{type Config}
 import rookery/keys
 import rookery/oauth/client
 import rookery/outbox
+import rookery/rate_limit
 import rookery/writer.{type Writer}
 import sqlight.{type Connection}
 
@@ -33,5 +34,8 @@ pub type Context {
     // Sign-in for apps (T377): where client metadata documents may be
     // fetched from (`client.LocalAllowed` only in tests).
     client_fetch: client.FetchPolicy,
+    // ... and the counters behind the rate limits on sign-in, sign-up and
+    // password reset requests (lower limits in tests).
+    limiter: rate_limit.Limiter,
   )
 }

@@ -19,6 +19,7 @@ import rookery
 import rookery/clock
 import rookery/config.{type Config, Config}
 import rookery/context.{type Context, Context}
+import rookery/rate_limit
 import rookery/repo
 import rookery/writer
 import simplifile
@@ -34,6 +35,7 @@ pub fn config() -> Config {
     secret: "test secret",
     handle_domain: ".vindor.test",
     plc: config.StandIn,
+    trust_proxy: False,
   )
 }
 
@@ -41,10 +43,18 @@ pub fn context() -> Context {
   context_with(config())
 }
 
-/// A context for `config`, with cheap password hashes: tests make many.
+/// A context for `config`, with cheap password hashes and loose rate
+/// limits: tests make many accounts and sign-ins from one address.
+/// `rate_limit_test` sets its own limits.
 pub fn context_with(config: Config) -> Context {
   let assert Ok(ctx) = rookery.open(config)
-  Context(..ctx, password_iterations: 1000)
+  let loose = rate_limit.Limit(1000, 10_000)
+  let rule = rate_limit.Rule(loose, loose)
+  Context(
+    ..ctx,
+    password_iterations: 1000,
+    limiter: rate_limit.new(rate_limit.Limits(rule, rule, rule)),
+  )
 }
 
 /// Starts a server on a free port and calls `run` with its base URL
@@ -56,9 +66,14 @@ pub fn serve(run: fn(String, Context) -> a) -> a {
 
 /// `serve` with settings of the test's choosing.
 pub fn serve_with(config: Config, run: fn(String, Context) -> a) -> a {
+  serve_context(context_with(config), run)
+}
+
+/// `serve` with a context of the test's making.
+pub fn serve_context(ctx: Context, run: fn(String, Context) -> a) -> a {
   let ports = process.new_subject()
   let assert Ok(ctx) =
-    rookery.listen(context_with(config), fn(port) { process.send(ports, port) })
+    rookery.listen(ctx, fn(port) { process.send(ports, port) })
   let assert Ok(port) = process.receive(ports, 5000)
   run("http://127.0.0.1:" <> int.to_string(port), ctx)
 }
@@ -67,11 +82,18 @@ pub fn serve_with(config: Config, run: fn(String, Context) -> a) -> a {
 /// (`http://127.0.0.1:<port>`), as an app must see it: OAuth checks the
 /// issuer and each DPoP proof's URL against the public URL.
 pub fn serve_public(run: fn(String, Context) -> a) -> a {
+  serve_public_with(fn(ctx) { ctx }, run)
+}
+
+/// `serve_public` with the context changed by `change` first.
+pub fn serve_public_with(
+  change: fn(Context) -> Context,
+  run: fn(String, Context) -> a,
+) -> a {
   let port = free_port()
   let base = "http://127.0.0.1:" <> int.to_string(port)
-  serve_with(Config(..config(), public_url: base, port:), fn(_, ctx) {
-    run(base, ctx)
-  })
+  let ctx = change(context_with(Config(..config(), public_url: base, port:)))
+  serve_context(ctx, fn(_, ctx) { run(base, ctx) })
 }
 
 @external(erlang, "support_ffi", "free_port")

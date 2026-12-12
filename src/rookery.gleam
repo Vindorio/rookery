@@ -10,7 +10,9 @@ import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
 import gleam/io
+import gleam/list
 import gleam/result
+import gleam/string
 import mist.{type Connection, type ResponseData}
 import rookery/accounts
 import rookery/config.{type Config}
@@ -20,6 +22,7 @@ import rookery/oauth/client
 import rookery/oauth/store as oauth_store
 import rookery/outbox
 import rookery/password
+import rookery/rate_limit
 import rookery/repo
 import rookery/router
 import rookery/server_key
@@ -64,6 +67,7 @@ pub fn listen(
   let config = ctx.config
   let wisp_handler = wisp_mist.handler(router.handle(_, ctx), config.secret)
   let handler = fn(req: Request(Connection)) -> Response(ResponseData) {
+    let req = with_client_ip(req, config)
     streams.upgrade(req, ctx) |> result.lazy_unwrap(fn() { wisp_handler(req) })
   }
   handler
@@ -76,6 +80,31 @@ pub fn listen(
   |> result.replace_error(
     "could not listen on port " <> int.to_string(config.port),
   )
+}
+
+/// Puts the client's address in `rate_limit.client_ip_header`, replacing
+/// any value the client sent: the connection's peer, or behind a trusted
+/// proxy the last `X-Forwarded-For` entry, the one the proxy added.
+fn with_client_ip(
+  req: Request(Connection),
+  config: Config,
+) -> Request(Connection) {
+  let peer = case mist.get_connection_info(req.body) {
+    Ok(info) -> mist.ip_address_to_string(info.ip_address)
+    Error(Nil) -> "unknown"
+  }
+  let forwarded = case config.trust_proxy {
+    True ->
+      request.get_header(req, "x-forwarded-for")
+      |> result.try(fn(header) { string.split(header, ",") |> list.last })
+      |> result.map(string.trim)
+    False -> Error(Nil)
+  }
+  let ip = case forwarded {
+    Ok(address) if address != "" -> address
+    _ -> peer
+  }
+  request.set_header(req, rate_limit.client_ip_header, ip)
 }
 
 /// The context without a listener: the data folder and the database, with
@@ -112,6 +141,7 @@ pub fn open(config: Config) -> Result(Context, String) {
     send_email: outbox.to_folder(config.data_dir),
     writer: writer.start(conn),
     client_fetch: client.PublicOnly,
+    limiter: rate_limit.new(rate_limit.defaults),
   ))
 }
 

@@ -8,6 +8,7 @@
 ////     xrpc.json(json.object([...]))
 
 import gleam/dynamic/decode.{type Decoder}
+import gleam/http/response
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -35,6 +36,12 @@ pub fn invalid(message: String) -> Response {
 /// 401: no valid credentials, or the wrong kind.
 pub fn auth_required(message: String) -> Response {
   error(401, "AuthenticationRequired", message)
+}
+
+/// 429 `RateLimitExceeded`, with how many seconds to wait.
+pub fn rate_limited(wait: Int) -> Response {
+  error(429, "RateLimitExceeded", "Too many attempts. Try again later.")
+  |> response.set_header("retry-after", int.to_string(wait))
 }
 
 pub fn not_implemented(method: String) -> Response {

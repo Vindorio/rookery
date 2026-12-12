@@ -41,6 +41,7 @@ import rookery/oauth/pages
 import rookery/oauth/scope
 import rookery/oauth/store
 import rookery/password
+import rookery/rate_limit
 import rookery/writer
 import wisp.{type Request, type Response}
 
@@ -258,14 +259,24 @@ fn sign_in(req: Request, ctx: Context) -> Response {
   use visit, values <- form(req, ctx)
   let field = fn(name) { list.key_find(values, name) |> result.unwrap("") }
   let identifier = string.trim(field("identifier"))
-  let again = fn(message) {
+  let again_with = fn(status, message) {
     show_sign_in(
       ctx,
       visit,
       Form(..blank_form(), identifier:, sign_in_error: Some(message)),
-      400,
+      status,
     )
   }
+  let again = again_with(400, _)
+  let limit =
+    rate_limit.hit(
+      ctx.limiter,
+      rate_limit.SignIn,
+      ip: rate_limit.client_ip(req),
+      account: sessions.sign_in_key(ctx, identifier),
+      now: now(),
+    )
+  use <- too_many(limit, fn() { again_with(429, too_many_message) })
   case sessions.check_password(ctx, identifier, field("password")) {
     Error(Nil) -> again("That email or handle and password do not match.")
     Ok(account) ->
@@ -282,17 +293,27 @@ fn create(req: Request, ctx: Context) -> Response {
   let field = fn(name) { list.key_find(values, name) |> result.unwrap("") }
   let email = string.trim(field("email"))
   let typed = string.trim(field("handle"))
-  let again = fn(message) {
+  let again_with = fn(status, message) {
     show_sign_in(
       ctx,
       visit,
       Form(..blank_form(), email:, handle: typed, create_error: Some(message)),
-      400,
+      status,
     )
   }
+  let again = again_with(400, _)
   case visit.request.login_hint {
     Some(_) -> again("The app asked for an account that already exists.")
     None -> {
+      let limit =
+        rate_limit.hit(
+          ctx.limiter,
+          rate_limit.CreateAccount,
+          ip: rate_limit.client_ip(req),
+          account: accounts.normalize_email(email),
+          now: now(),
+        )
+      use <- too_many(limit, fn() { again_with(429, too_many_message) })
       let new =
         accounts.NewAccount(
           email:,
@@ -304,6 +325,21 @@ fn create(req: Request, ctx: Context) -> Response {
         Error(error) -> again(create_problem(error))
       }
     }
+  }
+}
+
+const too_many_message = "Too many attempts. Wait a few minutes and try again."
+
+/// The page again, with 429, when an attempt is over a rate limit.
+fn too_many(
+  limit: Result(Nil, Int),
+  page: fn() -> Response,
+  next: fn() -> Response,
+) -> Response {
+  case limit {
+    Ok(Nil) -> next()
+    Error(wait) ->
+      page() |> response.set_header("retry-after", int.to_string(wait))
   }
 }
 
