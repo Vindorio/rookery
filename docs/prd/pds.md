@@ -1,6 +1,6 @@
 # Rookery: an account server for Vindor's own network
 
-**Status:** epics 1 and 2 built (2026-12-12); epic 3 part 1 built (reads, sync, streams); record writes and epic 4 are next · **Epics:** tsk `T374` to `T378`, thread
+**Status:** epics 1, 2 and 3 built (2026-12-12); epic 4 (sign-in for apps) is next · **Epics:** tsk `T374` to `T378`, thread
 `rookery` · **Supersedes:** the entity-only scope in `docs/plan.md` and in vindor-atproto's
 `docs/prd/entities.md` ("no logins")
 
@@ -37,7 +37,7 @@ rookery, and its records live in a signed repository that it owns.
 |---|---|---|---|
 | 1 | Rookery holds signed repositories | `T374` | built 2026-12-12, in review |
 | 2 | A business can create an account | `T375` | built 2026-12-12, in review |
-| 3 | Records go in and come out | `T376` | reads, sync and streams built 2026-12-12; writes next |
+| 3 | Records go in and come out | `T376` | built 2026-12-12, in review |
 | 4 | Apps sign in with a rookery account | `T377` | planned |
 | 5 | Vindor runs on its own network (in the Vindor repo) | `T378` | planned |
 
@@ -120,17 +120,47 @@ one; a used refresh token is refused the second time.
 `describeRepo`; `getRepo`, `getLatestCommit`, `listRepos`, `listReposByCollection`; the event
 log and `com.atproto.sync.subscribeRepos`; a Jetstream-shaped JSON stream of the same events.
 
-**Result (2026-12-12): reads, sync and both streams built; writes and `describeRepo` come after
-the accounts merge** (they need sessions and handles). `gleam test`, 66 tests, about 80 seconds.
+**Result (2026-12-12): met.** The "done when" is `done_when_test` in `test/writes_test.gleam`: a
+new account signs in with `createSession`, `putRecord`s `io.vindor.teaming.profile/self`, and the
+record comes back from `getRecord`, `listRecords` and `/subscribe` (parsed by Vindor's own
+Jetstream decoder) within a second of the write; another account's token gets 401. With
+`concurrent_writes_test` (below), `gleam test` runs 117 tests in about two minutes.
 
+- **One writer** (`rookery/writer`). Every write, to repositories and to the account tables,
+  runs in one process that owns the only connection that writes, one piece of work at a time in
+  the order it arrived. Requests read on a second connection that refuses writes
+  (`query_only`), so they only ever see committed data. The other design, a connection per write
+  with `begin immediate`, leans on SQLite's busy timeout: under load writers sleep and retry,
+  and past the timeout a write fails. The queue has neither, and SQLite allows one writer
+  anyway. `concurrent_writes_test` sends 20 `createRecord`s at once against one repository and
+  5 against another, each from its own process: all succeed, each makes one commit and one
+  event, and both repositories pass `atproto_repo`'s verification.
+- `createRecord`, `putRecord`, `deleteRecord`, `applyWrites` (`rookery/http/writes`), with field
+  and error names from the lexicons and behaviour checked against the reference server's code:
+  an access token for the repository's own account (someone else's is 401
+  `AuthenticationRequired`, an unknown one 403 `AccountNotFound`); `swapCommit` and
+  `swapRecord` (`null` means "no record"), 400 `InvalidSwap`; `putRecord` of the same record
+  and `deleteRecord` of a missing one succeed with no commit; `applyWrites` takes at most 200
+  writes, all in one commit. A record is a JSON object in the data model (no floats); a missing
+  `$type` becomes the collection and a different one is refused; `validationStatus` is
+  `unknown`, and `validate: true` is refused as the reference refuses an unknown lexicon. New
+  record keys are TIDs that never repeat in a repository. Bodies may be up to 1.1 MB (the
+  reference reads at most 150 KB of JSON).
+- `describeRepo`; `repo` takes a handle or a DID everywhere.
+- `createAccount` appends `#identity` and `#account` events in the same transaction as the
+  repository's first commit, in the reference's order. The account row goes in just before, on
+  its own, so two sign-ups for one handle cannot both reach the PLC directory.
+- Vindor's write requests (`vindor/atproto/repo.gleam`) are accepted as they are sent, but
+  Vindor authenticates with OAuth and DPoP, which is epic 4: until then rookery takes only its
+  own `Bearer` access tokens.
 - `getRecord`, `listRecords` (rkey descending, `reverse=true` ascending), `getRepo`,
-  `getLatestCommit`, `listRepos`, `listReposByCollection`. `repo` takes a DID until handle
-  lookup arrives with epic 2. The CAR from `getRepo` passes `atproto_repo`'s verification.
+  `getLatestCommit`, `listRepos`, `listReposByCollection`. The CAR from `getRepo` passes
+  `atproto_repo`'s verification.
 - `rookery/events`: an append-only log written in the same transaction as each commit, so one
   commit is one event and a failed batch is none. `seq` is the firehose cursor; `time_us`
   always goes up, one microsecond per operation, and is the Jetstream cursor.
-- `subscribeRepos` sends `#commit` frames (and `#identity`, `#account` once accounts append
-  them); a cursor past the newest event gets `FutureCursor` and the connection closes.
+- `subscribeRepos` sends `#commit`, `#identity` and `#account` frames; a cursor past the newest
+  event gets `FutureCursor` and the connection closes.
 - `GET /subscribe` sends Jetstream's JSON with `wantedCollections` (also `prefix.*`),
   `wantedDids` and `cursor`. Vindor's own Jetstream decoder parses it unchanged.
 - Each subscriber reads the log on its own SQLite connection every 100 ms; a write reaches
