@@ -7,7 +7,7 @@ It is built for [Vindor](https://vindor.io), which uses it as its own network: a
 business creates its account on rookery, and its records live in a repository it
 owns and can take elsewhere.
 
-**Status: early.** Only the data layer exists: there is no server to run yet. The plan and what is done are in
+**Status: early.** The server runs (`gleam run`, port 2583) with accounts, record reads, sync and both event streams. Record writes and sign-in for apps are next. The plan and what is done are in
 [`docs/prd/pds.md`](docs/prd/pds.md).
 
 | Part | State |
@@ -20,7 +20,7 @@ owns and can take elsewhere.
 ## Development
 
 ```sh
-gleam test   # 66 tests, under a minute and a half: one of them makes 1,000 random commits
+gleam test   # 101 tests, about a minute and a half: one of them makes 1,000 random commits
 ```
 
 Erlang/OTP 27 or newer. Signing and hashing use Erlang's `crypto`; the one native

@@ -1,6 +1,6 @@
 # Rookery: an account server for Vindor's own network
 
-**Status:** epic 1 built and tested (2026-12-12); epic 2 is next · **Epics:** tsk `T374` to `T378`, thread
+**Status:** epics 1 and 2 built (2026-12-12); epic 3 part 1 built (reads, sync, streams); record writes and epic 4 are next · **Epics:** tsk `T374` to `T378`, thread
 `rookery` · **Supersedes:** the entity-only scope in `docs/plan.md` and in vindor-atproto's
 `docs/prd/entities.md` ("no logins")
 
@@ -37,7 +37,7 @@ rookery, and its records live in a signed repository that it owns.
 |---|---|---|---|
 | 1 | Rookery holds signed repositories | `T374` | built 2026-12-12, in review |
 | 2 | A business can create an account | `T375` | built 2026-12-12, in review |
-| 3 | Records go in and come out | `T376` | planned |
+| 3 | Records go in and come out | `T376` | reads, sync and streams built 2026-12-12; writes next |
 | 4 | Apps sign in with a rookery account | `T377` | planned |
 | 5 | Vindor runs on its own network (in the Vindor repo) | `T378` | planned |
 
