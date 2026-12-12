@@ -12,11 +12,16 @@ import gleam/int
 import gleam/io
 import gleam/result
 import mist.{type Connection, type ResponseData}
+import rookery/accounts
 import rookery/config.{type Config}
 import rookery/context.{type Context, Context}
 import rookery/http/streams
+import rookery/outbox
+import rookery/password
 import rookery/repo
 import rookery/router
+import rookery/server_key
+import rookery/vault
 import simplifile
 import wisp
 import wisp/wisp_mist
@@ -44,6 +49,16 @@ pub fn start(
   on_listen: fn(Int) -> Nil,
 ) -> Result(Context, String) {
   use ctx <- result.try(open(config))
+  listen(ctx, on_listen)
+}
+
+/// Starts listening with a context already opened: `start` without `open`,
+/// for tests that change the context first.
+pub fn listen(
+  ctx: Context,
+  on_listen: fn(Int) -> Nil,
+) -> Result(Context, String) {
+  let config = ctx.config
   let wisp_handler = wisp_mist.handler(router.handle(_, ctx), config.secret)
   let handler = fn(req: Request(Connection)) -> Response(ResponseData) {
     streams.upgrade(req, ctx) |> result.lazy_unwrap(fn() { wisp_handler(req) })
@@ -72,7 +87,19 @@ pub fn open(config: Config) -> Result(Context, String) {
   use db <- result.try(
     repo.open(path) |> result.replace_error("could not open " <> path),
   )
-  Ok(Context(config:, db:, db_path: path))
+  use _ <- result.try(accounts.setup(db))
+  use rotation_key <- result.try(server_key.rotation_key(
+    db,
+    vault.from_secret(config.secret),
+  ))
+  Ok(Context(
+    config:,
+    db:,
+    db_path: path,
+    rotation_key:,
+    password_iterations: password.iterations,
+    send_email: outbox.to_folder(config.data_dir),
+  ))
 }
 
 fn stop(message: String) -> a {
