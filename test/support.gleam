@@ -8,6 +8,7 @@
 import gleam/erlang/process
 import gleam/int
 import rookery
+import rookery/clock
 import rookery/config.{type Config, Config}
 import rookery/context.{type Context}
 import simplifile
@@ -42,7 +43,13 @@ pub fn serve(run: fn(String, Context) -> a) -> a {
 }
 
 fn temp_dir() -> String {
-  let dir = "/tmp/rookery-test-" <> int.to_string(unique())
+  // The time too: unique integers start again with each test run, and the
+  // folders of earlier runs are still there.
+  let dir =
+    "/tmp/rookery-test-"
+    <> int.to_string(clock.now_micros())
+    <> "-"
+    <> int.to_string(unique())
   let assert Ok(_) = simplifile.create_directory_all(dir)
   dir
 }

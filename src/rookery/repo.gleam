@@ -9,6 +9,7 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/set
 import rookery/car
@@ -68,6 +69,7 @@ create table if not exists records (
 ) strict, without rowid;
 
 create index if not exists records_by_cid on records (did, cid);
+create index if not exists records_by_collection on records (collection, did);
 
 create table if not exists blocks (
   did text not null,
@@ -315,6 +317,104 @@ pub fn record(
     }
     [] -> Error(NoSuchRecord(collection <> "/" <> rkey))
   }
+}
+
+/// A page of a collection's records: key, CID and value. Newest key first,
+/// or oldest first with `reverse`. `after` is the last key of the page
+/// before.
+pub fn records(
+  conn: Connection,
+  did did: String,
+  collection collection: String,
+  limit limit: Int,
+  after after: Option(String),
+  reverse reverse: Bool,
+) -> Result(List(#(String, Cid, cbor.Value)), Error) {
+  let #(compare, order) = case reverse {
+    True -> #(">", "asc")
+    False -> #("<", "desc")
+  }
+  let #(cursor, values) = case after {
+    Some(rkey) -> #(" and r.rkey " <> compare <> " ?", [sqlight.text(rkey)])
+    None -> #("", [])
+  }
+  use rows <- result.try(
+    sqlight.query("select r.rkey, b.cid, b.bytes from records r
+       join blocks b on b.did = r.did and b.cid = r.cid
+       where r.did = ? and r.collection = ?" <> cursor <> " order by r.rkey " <> order <> " limit ?", on: conn, with: list.flatten(
+      [
+        [sqlight.text(did), sqlight.text(collection)],
+        values,
+        [sqlight.int(limit)],
+      ],
+    ), expecting: {
+      use rkey <- decode.field(0, decode.string)
+      use link <- decode.field(1, decode.string)
+      use bytes <- decode.field(2, decode.bit_array)
+      decode.success(#(rkey, link, bytes))
+    })
+    |> result.map_error(Database),
+  )
+  list.try_map(rows, fn(row) {
+    let #(rkey, link, bytes) = row
+    use link <- result.try(parse(link))
+    case cbor.decode(bytes) {
+      Ok(value) -> Ok(#(rkey, link, value))
+      Error(_) -> Error(Corrupt("record " <> cid.to_string(link)))
+    }
+  })
+}
+
+/// A page of every repository's head, in DID order. `after` is the last DID
+/// of the page before.
+pub fn heads(
+  conn: Connection,
+  limit limit: Int,
+  after after: Option(String),
+) -> Result(List(Head), Error) {
+  use rows <- result.try(
+    sqlight.query(
+      "select did, head, rev, data from repos where did > ?
+       order by did limit ?",
+      on: conn,
+      with: [sqlight.text(option.unwrap(after, "")), sqlight.int(limit)],
+      expecting: {
+        use did <- decode.field(0, decode.string)
+        use head <- decode.field(1, decode.string)
+        use rev <- decode.field(2, decode.string)
+        use data <- decode.field(3, decode.string)
+        decode.success(#(did, head, rev, data))
+      },
+    )
+    |> result.map_error(Database),
+  )
+  list.try_map(rows, fn(row) {
+    use commit <- result.try(parse(row.1))
+    use data <- result.map(parse(row.3))
+    Head(did: row.0, commit:, rev: row.2, data:)
+  })
+}
+
+/// A page of the DIDs whose repositories hold at least one record in
+/// `collection`, in DID order.
+pub fn dids_with(
+  conn: Connection,
+  collection collection: String,
+  limit limit: Int,
+  after after: Option(String),
+) -> Result(List(String), Error) {
+  sqlight.query(
+    "select distinct did from records where collection = ? and did > ?
+     order by did limit ?",
+    on: conn,
+    with: [
+      sqlight.text(collection),
+      sqlight.text(option.unwrap(after, "")),
+      sqlight.int(limit),
+    ],
+    expecting: decode.at([0], decode.string),
+  )
+  |> result.map_error(Database)
 }
 
 /// The whole repository as a CAR file: the commit, the tree, every record.
