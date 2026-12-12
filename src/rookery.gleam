@@ -16,6 +16,7 @@ import rookery/accounts
 import rookery/config.{type Config}
 import rookery/context.{type Context, Context}
 import rookery/http/streams
+import rookery/oauth/client
 import rookery/outbox
 import rookery/password
 import rookery/repo
@@ -105,6 +106,7 @@ pub fn open(config: Config) -> Result(Context, String) {
     password_iterations: password.iterations,
     send_email: outbox.to_folder(config.data_dir),
     writer: writer.start(conn),
+    client_fetch: client.PublicOnly,
   ))
 }
 

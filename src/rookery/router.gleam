@@ -5,6 +5,7 @@ import gleam/json
 import gleam/result
 import rookery/context.{type Context}
 import rookery/http/accounts
+import rookery/http/oauth
 import rookery/http/records
 import rookery/http/writes
 import rookery/xrpc
@@ -16,6 +17,7 @@ pub fn handle(req: Request, ctx: Context) -> Response {
   use req <- wisp.handle_head(req)
   let segments = wisp.path_segments(req)
   accounts.route(req, segments, ctx)
+  |> result.lazy_or(fn() { oauth.route(req, segments, ctx) })
   |> result.lazy_or(fn() { records.route(req, segments, ctx) })
   |> result.lazy_or(fn() { writes.route(req, segments, ctx) })
   |> result.lazy_unwrap(fn() { fallback(segments) })

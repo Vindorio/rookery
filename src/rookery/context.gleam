@@ -6,6 +6,7 @@
 
 import rookery/config.{type Config}
 import rookery/keys
+import rookery/oauth/client
 import rookery/outbox
 import rookery/writer.{type Writer}
 import sqlight.{type Connection}
@@ -29,5 +30,8 @@ pub type Context {
     // Records (T376): the one process that writes to the database, on a
     // connection of its own (see `rookery/writer`).
     writer: Writer,
+    // Sign-in for apps (T377): where client metadata documents may be
+    // fetched from (`client.LocalAllowed` only in tests).
+    client_fetch: client.FetchPolicy,
   )
 }
