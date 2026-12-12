@@ -21,6 +21,7 @@ import rookery/context.{type Context}
 import rookery/did_doc
 import rookery/email_codes
 import rookery/jwt
+import rookery/oauth/store as oauth_store
 import rookery/outbox
 import rookery/password
 import rookery/sessions as tokens
@@ -267,7 +268,9 @@ fn reset_password(req: Request, ctx: Context) -> Response {
           let changed = {
             use conn <- writer.transaction(ctx.writer)
             use _ <- result.try(accounts.set_password(conn, did, hash))
-            tokens.revoke_all(conn, did)
+            use _ <- result.try(tokens.revoke_all(conn, did))
+            // Apps signed in with the old password are signed out too.
+            oauth_store.revoke_all(conn, did)
           }
           case changed {
             Ok(Nil) -> wisp.ok()

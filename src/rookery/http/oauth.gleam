@@ -10,19 +10,24 @@
 ////   and gets a `request_uri` for the authorize page.
 //// - `/oauth/authorize`: the page where a person signs in and approves the
 ////   app (`rookery/http/authorize`).
+//// - `POST /oauth/token`: a code, or a refresh token, for DPoP-bound tokens.
+//// - `POST /oauth/revoke`: ends the session a token belongs to (RFC 7009).
 ////
 //// These endpoints allow any origin (CORS), as the spec asks. Every answer
 //// to a request with a DPoP proof carries a fresh `DPoP-Nonce`. Errors are
 //// OAuth's: `{"error": "invalid_request", "error_description": "..."}`.
 
+import gleam/bit_array
+import gleam/crypto
 import gleam/http
 import gleam/http/request
 import gleam/http/response
 import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import rookery/accounts
 import rookery/clock
 import rookery/context.{type Context}
 import rookery/http/authorize
@@ -30,7 +35,9 @@ import rookery/oauth/client
 import rookery/oauth/dpop
 import rookery/oauth/scope
 import rookery/oauth/store
+import rookery/password
 import rookery/writer
+import sqlight
 import wisp.{type Request, type Response}
 
 /// The prefix of every request URI rookery hands out.
@@ -47,6 +54,8 @@ pub fn route(
     [".well-known", "oauth-authorization-server"] ->
       Ok(get(req, fn() { authorization_server(ctx) }))
     ["oauth", "par"] -> Ok(post(req, fn() { par(req, ctx) }))
+    ["oauth", "token"] -> Ok(post(req, fn() { token(req, ctx) }))
+    ["oauth", "revoke"] -> Ok(post(req, fn() { revoke(req, ctx) }))
     ["oauth", "authorize", ..] -> authorize.route(req, segments, ctx)
     _ -> Error(Nil)
   }
@@ -222,6 +231,222 @@ fn is_challenge(text: String) -> Bool {
       c,
     )
   })
+}
+
+// --- tokens ------------------------------------------------------------------------
+
+/// What a token request comes to. Failures that end the session are
+/// outcomes too, so the transaction that ends it commits.
+type Outcome {
+  Issued(store.Session, store.Tokens)
+  Refused(error: String, description: String)
+  /// A code or refresh token used a second time: the session is ended.
+  Replayed(description: String)
+}
+
+/// `grant_type=authorization_code` or `refresh_token`, with a DPoP proof
+/// whose key the tokens are bound to. Follows the reference's
+/// `token-manager.ts`: a code works once, and using it again ends the
+/// session; a refresh token works once, and using an old one again ends the
+/// session.
+fn token(req: Request, ctx: Context) -> Response {
+  use form <- form(req, ctx)
+  use proof <- proof(req, ctx, "/oauth/token")
+  use client_id <- required(ctx, form, "client_id")
+  use grant_type <- required(ctx, form, "grant_type")
+  let now = now()
+  let outcome = case grant_type {
+    "authorization_code" -> {
+      use code <- required_field(form, "code")
+      use redirect_uri <- required_field(form, "redirect_uri")
+      use verifier <- required_field(form, "code_verifier")
+      use conn <- writer.transaction(ctx.writer)
+      exchange(conn, client_id, code, redirect_uri, verifier, proof, now)
+    }
+    "refresh_token" -> {
+      use refresh <- required_field(form, "refresh_token")
+      use conn <- writer.transaction(ctx.writer)
+      refresh_tokens(conn, client_id, refresh, proof, now)
+    }
+    _ ->
+      Ok(Refused(
+        "unsupported_grant_type",
+        "grant_type must be authorization_code or refresh_token",
+      ))
+  }
+  case outcome {
+    Ok(Issued(session, tokens)) ->
+      json.object([
+        #("access_token", json.string(tokens.access)),
+        #("token_type", json.string("DPoP")),
+        #("expires_in", json.int(tokens.expires_in)),
+        #("refresh_token", json.string(tokens.refresh)),
+        #("scope", json.string(session.scope)),
+        #("sub", json.string(session.did)),
+      ])
+      |> answer(ctx, 200)
+    Ok(Refused(error, description)) -> oauth_error(ctx, 400, error, description)
+    Ok(Replayed(description)) ->
+      oauth_error(ctx, 400, "invalid_grant", description)
+    Error(_) -> server_error(ctx, "could not issue tokens")
+  }
+}
+
+fn exchange(
+  conn: sqlight.Connection,
+  client_id: String,
+  code: String,
+  redirect_uri: String,
+  verifier: String,
+  proof: dpop.Proof,
+  now: Int,
+) -> Result(Outcome, sqlight.Error) {
+  case store.by_code(conn, code) {
+    Error(Nil) -> Ok(Refused("invalid_grant", "Invalid code"))
+    Ok(session) if session.code_used ->
+      end(conn, session, Replayed("Code replayed"))
+    Ok(session) -> {
+      // Any failure from here on uses the code up.
+      let problem = case Nil {
+        _ if session.code_expires_at <= now -> Some("Code expired")
+        _ if session.client_id != client_id ->
+          Some("The code was issued to another client")
+        _ if session.redirect_uri != redirect_uri ->
+          Some("redirect_uri does not match the request's")
+        _ if session.dpop_jkt != proof.jkt ->
+          Some("The DPoP key is not the one the request was made with")
+        _ -> check_verifier(verifier, session.code_challenge)
+      }
+      case problem, accounts.by_did(conn, session.did) {
+        Some(description), _ ->
+          end(conn, session, Refused("invalid_grant", description))
+        None, Error(Nil) ->
+          end(conn, session, Refused("invalid_grant", "The account is gone"))
+        None, Ok(_) ->
+          case store.exchange(conn, session, now) {
+            Ok(tokens) -> Ok(Issued(session, tokens))
+            Error(Nil) -> Ok(Refused("invalid_grant", "Code replayed"))
+          }
+      }
+    }
+  }
+}
+
+/// PKCE: the verifier's S256 must be the challenge (RFC 7636).
+fn check_verifier(verifier: String, challenge: String) -> Option(String) {
+  let length = string.length(verifier)
+  let shaped =
+    length >= 43
+    && length <= 128
+    && list.all(string.to_graphemes(verifier), fn(c) {
+      string.contains(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~",
+        c,
+      )
+    })
+  let computed =
+    crypto.hash(crypto.Sha256, <<verifier:utf8>>)
+    |> bit_array.base64_url_encode(False)
+  case shaped && password.equal(<<computed:utf8>>, <<challenge:utf8>>) {
+    True -> None
+    False -> Some("code_verifier does not match the code_challenge")
+  }
+}
+
+fn refresh_tokens(
+  conn: sqlight.Connection,
+  client_id: String,
+  refresh: String,
+  proof: dpop.Proof,
+  now: Int,
+) -> Result(Outcome, sqlight.Error) {
+  case store.by_refresh(conn, refresh) {
+    Error(Nil) ->
+      case store.by_old_refresh(conn, refresh) {
+        Ok(session) -> end(conn, session, Replayed("Refresh token replayed"))
+        Error(Nil) -> Ok(Refused("invalid_grant", "Invalid refresh token"))
+      }
+    Ok(session) if session.expires_at <= now ->
+      end(conn, session, Refused("invalid_grant", "Session expired"))
+    Ok(session) if session.client_id != client_id ->
+      Ok(Refused("invalid_grant", "The token was issued to another client"))
+    Ok(session) if session.dpop_jkt != proof.jkt ->
+      Ok(Refused(
+        "invalid_grant",
+        "The DPoP key is not the one the tokens are bound to",
+      ))
+    Ok(session) ->
+      case accounts.by_did(conn, session.did) {
+        Error(Nil) ->
+          end(conn, session, Refused("invalid_grant", "The account is gone"))
+        Ok(_) ->
+          case store.rotate(conn, session, now) {
+            Ok(tokens) -> Ok(Issued(session, tokens))
+            Error(Nil) -> Ok(Refused("invalid_grant", "Invalid refresh token"))
+          }
+      }
+  }
+}
+
+/// Ends a session, and answers `outcome`.
+fn end(
+  conn: sqlight.Connection,
+  session: store.Session,
+  outcome: Outcome,
+) -> Result(Outcome, sqlight.Error) {
+  store.revoke(conn, session.id) |> result.replace(outcome)
+}
+
+/// A field a grant needs; its absence is a refusal.
+fn required_field(
+  form: List(#(String, String)),
+  name: String,
+  next: fn(String) -> Result(Outcome, sqlight.Error),
+) -> Result(Outcome, sqlight.Error) {
+  case list.key_find(form, name) {
+    Ok(value) if value != "" -> next(value)
+    _ -> Ok(Refused("invalid_request", "Missing " <> name))
+  }
+}
+
+/// Revocation (RFC 7009): ends the session of an access or refresh token.
+/// The answer is 200 whether or not the token was known. A DPoP proof is
+/// not needed; one that is sent is checked.
+fn revoke(req: Request, ctx: Context) -> Response {
+  use form <- form(req, ctx)
+  use <- optional_proof(req, ctx, "/oauth/revoke")
+  use token <- required(ctx, form, "token")
+  let client_id = list.key_find(form, "client_id")
+  let ended =
+    writer.write(ctx.writer, fn(conn) {
+      let found =
+        store.by_refresh(conn, token)
+        |> result.lazy_or(fn() { store.by_access(conn, token, now()) })
+      case found {
+        Ok(session) ->
+          case client_id == Ok(session.client_id) {
+            True -> store.revoke(conn, session.id)
+            False -> Ok(Nil)
+          }
+        Error(Nil) -> Ok(Nil)
+      }
+    })
+  case ended {
+    Ok(Nil) -> wisp.ok() |> oauth_headers(ctx)
+    Error(_) -> server_error(ctx, "could not revoke a token")
+  }
+}
+
+fn optional_proof(
+  req: Request,
+  ctx: Context,
+  path: String,
+  next: fn() -> Response,
+) -> Response {
+  case request.get_header(req, "dpop") {
+    Error(Nil) -> next()
+    Ok(_) -> proof(req, ctx, path, fn(_) { next() })
+  }
 }
 
 // --- DPoP ------------------------------------------------------------------------

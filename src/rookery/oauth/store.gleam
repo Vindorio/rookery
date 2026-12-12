@@ -317,6 +317,178 @@ pub fn issue_code(
   code
 }
 
+// --- an app's session: tokens ----------------------------------------------------
+
+pub type Session {
+  Session(
+    id: String,
+    did: String,
+    client_id: String,
+    scope: String,
+    dpop_jkt: String,
+    redirect_uri: String,
+    code_challenge: String,
+    code_expires_at: Int,
+    code_used: Bool,
+    created_at: Int,
+    expires_at: Int,
+    access_expires_at: Int,
+  )
+}
+
+pub type Tokens {
+  Tokens(access: String, refresh: String, expires_in: Int)
+}
+
+/// The session a code was issued for, used or not.
+pub fn by_code(conn: Connection, code: String) -> Result(Session, Nil) {
+  find_session(conn, "code_hash = ?", digest(code))
+}
+
+/// The session a refresh token belongs to now.
+pub fn by_refresh(conn: Connection, token: String) -> Result(Session, Nil) {
+  find_session(conn, "refresh_hash = ?", digest(token))
+}
+
+/// The session whose refresh token was this one before its last refresh:
+/// a refresh token used twice.
+pub fn by_old_refresh(conn: Connection, token: String) -> Result(Session, Nil) {
+  find_session(conn, "previous_refresh_hash = ?", digest(token))
+}
+
+/// The session an access token belongs to, while the token works.
+pub fn by_access(
+  conn: Connection,
+  token: String,
+  now: Int,
+) -> Result(Session, Nil) {
+  use session <- result.try(find_session(conn, "access_hash = ?", digest(token)))
+  case session.access_expires_at > now && session.expires_at > now {
+    True -> Ok(session)
+    False -> Error(Nil)
+  }
+}
+
+/// The first tokens of a session, for its code, which then stops working.
+/// Of two exchanges at once, only one gets tokens.
+pub fn exchange(
+  conn: Connection,
+  session: Session,
+  now: Int,
+) -> Result(Tokens, Nil) {
+  new_tokens(conn, session, "code_used = 0", now)
+}
+
+/// New tokens for a session; the old refresh token stops working, and is
+/// remembered so that using it again ends the session.
+pub fn rotate(
+  conn: Connection,
+  session: Session,
+  now: Int,
+) -> Result(Tokens, Nil) {
+  new_tokens(conn, session, "code_used = 1", now)
+}
+
+fn new_tokens(
+  conn: Connection,
+  session: Session,
+  condition: String,
+  now: Int,
+) -> Result(Tokens, Nil) {
+  let access = secret()
+  let refresh = secret()
+  let access_expires_at = int_min(now + access_lifetime, session.expires_at)
+  let changed =
+    sql.changed(conn, "update oauth_sessions set code_used = 1, access_hash = ?,
+         access_expires_at = ?, previous_refresh_hash = refresh_hash,
+         refresh_hash = ?
+       where id = ? and " <> condition, [
+      sqlight.text(digest(access)),
+      sqlight.int(access_expires_at),
+      sqlight.text(digest(refresh)),
+      sqlight.text(session.id),
+    ])
+  case changed {
+    Ok(1) -> Ok(Tokens(access:, refresh:, expires_in: access_expires_at - now))
+    _ -> Error(Nil)
+  }
+}
+
+fn int_min(a: Int, b: Int) -> Int {
+  case a < b {
+    True -> a
+    False -> b
+  }
+}
+
+/// Ends a session: its tokens stop working.
+pub fn revoke(
+  conn: Connection,
+  session_id: String,
+) -> Result(Nil, sqlight.Error) {
+  sql.run(conn, "delete from oauth_sessions where id = ?", [
+    sqlight.text(session_id),
+  ])
+}
+
+/// Ends every app session of an account, as after a password reset.
+pub fn revoke_all(conn: Connection, did: String) -> Result(Nil, sqlight.Error) {
+  sql.run(conn, "delete from oauth_sessions where did = ?", [sqlight.text(did)])
+}
+
+/// The app sessions an account has: for tests.
+pub fn count_sessions(conn: Connection, did: String) -> Int {
+  sql.one(
+    conn,
+    "select count(*) from oauth_sessions where did = ?",
+    [sqlight.text(did)],
+    decode.at([0], decode.int),
+  )
+  |> result.unwrap(0)
+}
+
+fn find_session(
+  conn: Connection,
+  condition: String,
+  value: String,
+) -> Result(Session, Nil) {
+  sql.one(
+    conn,
+    "select id, did, client_id, scope, dpop_jkt, redirect_uri, code_challenge,
+       code_expires_at, code_used, created_at, expires_at, access_expires_at
+     from oauth_sessions where " <> condition,
+    [sqlight.text(value)],
+    {
+      use id <- decode.field(0, decode.string)
+      use did <- decode.field(1, decode.string)
+      use client_id <- decode.field(2, decode.string)
+      use scope <- decode.field(3, decode.string)
+      use dpop_jkt <- decode.field(4, decode.string)
+      use redirect_uri <- decode.field(5, decode.string)
+      use code_challenge <- decode.field(6, decode.string)
+      use code_expires_at <- decode.field(7, decode.int)
+      use code_used <- decode.field(8, sqlight.decode_bool())
+      use created_at <- decode.field(9, decode.int)
+      use expires_at <- decode.field(10, decode.int)
+      use access_expires_at <- decode.field(11, decode.int)
+      decode.success(Session(
+        id:,
+        did:,
+        client_id:,
+        scope:,
+        dpop_jkt:,
+        redirect_uri:,
+        code_challenge:,
+        code_expires_at:,
+        code_used:,
+        created_at:,
+        expires_at:,
+        access_expires_at:,
+      ))
+    },
+  )
+}
+
 // --- DPoP proof ids ------------------------------------------------------------
 
 /// Records a DPoP proof's `jti` until `expires_at`. A `jti` already seen is
