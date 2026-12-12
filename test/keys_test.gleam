@@ -5,9 +5,11 @@ import gleam/list
 import gleam/string
 import rookery/keys
 
-const half_order_k256 = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+const half_order_k256 =
+  0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 
-const half_order_p256 = 0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8
+const half_order_p256 =
+  0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8
 
 pub fn a_signature_verifies_and_only_for_its_message_and_key_test() {
   list.each([keys.Secp256k1, keys.P256], fn(curve) {

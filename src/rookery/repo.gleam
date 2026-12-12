@@ -50,7 +50,8 @@ pub type Applied {
   Applied(head: Head, blocks: List(#(Cid, BitArray)))
 }
 
-const schema = "
+const schema =
+  "
 create table if not exists repos (
   did text primary key,
   head text not null,
