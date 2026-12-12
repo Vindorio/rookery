@@ -1,0 +1,10 @@
+# Railway: build from the Dockerfile, and only call the deploy healthy when
+# the server answers.
+[build]
+builder = "DOCKERFILE"
+
+[deploy]
+healthcheckPath = "/xrpc/_health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
