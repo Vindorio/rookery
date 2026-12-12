@@ -5,12 +5,12 @@
 ////
 //// Tokens come in `Authorization: Bearer <token>`: the access token for
 //// reading the session and confirming an email, the refresh token for
-//// refreshing and signing out. Token errors use the reference server's
+//// refreshing and signing out. `getSession` also takes an app's DPoP token
+//// (`rookery/http/caller`). Token errors use the reference server's
 //// names and statuses: `InvalidToken` and `ExpiredToken`, 400.
 
 import gleam/dynamic/decode
 import gleam/http
-import gleam/http/request
 import gleam/json.{type Json}
 import gleam/option.{None, Some}
 import gleam/result
@@ -20,7 +20,7 @@ import rookery/clock
 import rookery/context.{type Context}
 import rookery/did_doc
 import rookery/email_codes
-import rookery/jwt
+import rookery/http/caller
 import rookery/oauth/store as oauth_store
 import rookery/outbox
 import rookery/password
@@ -110,10 +110,10 @@ pub fn check_password(
 }
 
 fn refresh_session(req: Request, ctx: Context) -> Response {
-  use token <- bearer(req)
+  use token <- caller.bearer(req)
   let refreshed =
     writer.transaction(ctx.writer, fn(conn) {
-      tokens.refresh(conn, issuer(ctx), token, now())
+      tokens.refresh(conn, caller.issuer(ctx), token, now())
     })
   case refreshed {
     Ok(#(did, pair)) ->
@@ -125,40 +125,49 @@ fn refresh_session(req: Request, ctx: Context) -> Response {
               ..session_fields(ctx, account, pair)
             ]),
           )
-        Error(Nil) -> token_error(tokens.InvalidToken)
+        Error(Nil) -> caller.token_error(tokens.InvalidToken)
       }
-    Error(error) -> token_error(error)
+    Error(error) -> caller.token_error(error)
   }
 }
 
+/// Takes an app's DPoP token too. An app is not told the email address: no
+/// scope rookery grants covers it.
 fn get_session(req: Request, ctx: Context) -> Response {
-  use account <- signed_in_account(req, ctx)
+  use who <- caller.authenticate(req, ctx)
+  let account = caller.account(who)
+  let email = case who {
+    caller.Session(_) -> [
+      #("email", json.string(account.email)),
+      #("emailConfirmed", json.bool(account.email_confirmed)),
+    ]
+    caller.App(..) -> []
+  }
   xrpc.json(
     json.object([
       #("handle", json.string(account.handle)),
       #("did", json.string(account.did)),
-      #("email", json.string(account.email)),
-      #("emailConfirmed", json.bool(account.email_confirmed)),
       #("didDoc", document(ctx, account)),
       #("active", json.bool(True)),
+      ..email
     ]),
   )
 }
 
 fn delete_session(req: Request, ctx: Context) -> Response {
-  use token <- bearer(req)
+  use token <- caller.bearer(req)
   case
     writer.write(ctx.writer, fn(conn) {
-      tokens.revoke(conn, issuer(ctx), token, now())
+      tokens.revoke(conn, caller.issuer(ctx), token, now())
     })
   {
     Ok(_did) -> wisp.ok()
-    Error(error) -> token_error(error)
+    Error(error) -> caller.token_error(error)
   }
 }
 
 fn request_email_confirmation(req: Request, ctx: Context) -> Response {
-  use account <- signed_in_account(req, ctx)
+  use account <- caller.signed_in_account(req, ctx)
   case new_code(ctx, account.did, email_codes.ConfirmEmail) {
     Ok(code) -> {
       send(
@@ -180,7 +189,7 @@ fn request_email_confirmation(req: Request, ctx: Context) -> Response {
 }
 
 fn confirm_email(req: Request, ctx: Context) -> Response {
-  use account <- signed_in_account(req, ctx)
+  use account <- caller.signed_in_account(req, ctx)
   use #(email, code) <- xrpc.body(req, {
     use email <- decode.field("email", decode.string)
     use token <- decode.field("token", decode.string)
@@ -314,19 +323,12 @@ fn issue(
 ) -> Response {
   case
     writer.write(ctx.writer, fn(conn) {
-      tokens.issue(conn, issuer(ctx), did, now())
+      tokens.issue(conn, caller.issuer(ctx), did, now())
     })
   {
     Ok(pair) -> next(pair)
     Error(_) -> server_error("could not store a session")
   }
-}
-
-fn issuer(ctx: Context) -> tokens.Issuer {
-  tokens.Issuer(
-    signer: jwt.signer(ctx.config.secret),
-    audience: accounts.server_did(ctx.config),
-  )
 }
 
 /// A new email code. Asking again replaces the old code, in one step.
@@ -337,32 +339,6 @@ fn new_code(
 ) -> Result(String, sqlight.Error) {
   use conn <- writer.transaction(ctx.writer)
   email_codes.new(conn, did, purpose, now())
-}
-
-/// The account an access token was issued to: what every endpoint that
-/// needs a signed-in account starts with, record writes included. No token
-/// is 401 `AuthenticationRequired`; a bad or expired one is 400.
-pub fn signed_in_account(
-  req: Request,
-  ctx: Context,
-  next: fn(Account) -> Response,
-) -> Response {
-  use token <- bearer(req)
-  case tokens.check_access(issuer(ctx), token, now()) {
-    Ok(did) ->
-      case accounts.by_did(ctx.db, did) {
-        Ok(account) -> next(account)
-        Error(Nil) -> token_error(tokens.InvalidToken)
-      }
-    Error(error) -> token_error(error)
-  }
-}
-
-fn bearer(req: Request, next: fn(String) -> Response) -> Response {
-  case request.get_header(req, "authorization") {
-    Ok("Bearer " <> token) | Ok("bearer " <> token) -> next(string.trim(token))
-    _ -> xrpc.auth_required("Authorization is required")
-  }
 }
 
 /// A full handle from what someone typed: `acme` means `acme<domain>`.
@@ -391,16 +367,6 @@ fn bad_password() -> Response {
     "InvalidPassword",
     "A password must be 8 to 256 characters long",
   )
-}
-
-fn token_error(error: tokens.Error) -> Response {
-  case error {
-    tokens.InvalidToken ->
-      xrpc.error(400, "InvalidToken", "Token could not be verified")
-    tokens.ExpiredToken -> xrpc.error(400, "ExpiredToken", "Token has expired")
-    tokens.Revoked -> xrpc.error(400, "ExpiredToken", "Token has been revoked")
-    tokens.Database(_) -> server_error("could not read a session")
-  }
 }
 
 fn code_error(error: email_codes.Error) -> Response {

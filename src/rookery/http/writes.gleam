@@ -1,10 +1,15 @@
 //// Record writes (T376): `com.atproto.repo.createRecord`, `putRecord`,
 //// `deleteRecord` and `applyWrites`.
 ////
-//// Each needs `Authorization: Bearer <accessJwt>`, and `repo` must name the
-//// token's own account, by DID or handle. As in the reference server, an
-//// unknown account is 403 `AccountNotFound` and someone else's repository
-//// is 401 `AuthenticationRequired`.
+//// Each needs `Authorization: Bearer <accessJwt>`, or an app's
+//// `Authorization: DPoP <token>` with its proof (`rookery/http/caller`), and
+//// `repo` must name the token's own account, by DID or handle. As in the
+//// reference server, an unknown account is 403 `AccountNotFound` and
+//// someone else's repository is 401 `AuthenticationRequired`. An app also
+//// needs the `repo:` scope for the collection and action: `create` for
+//// `createRecord`, `create` and `update` for `putRecord`, `delete` for
+//// `deleteRecord`, and each write's own for `applyWrites`; without it the
+//// answer is 403 `ScopeMissingError`.
 ////
 //// A record is a JSON object in the atproto data model (`rookery/atjson`):
 //// whole numbers only, `$bytes` and `$link` for bytes and links. Its `$type`
@@ -33,9 +38,10 @@ import rookery/cbor
 import rookery/cid.{type Cid}
 import rookery/clock
 import rookery/context.{type Context}
+import rookery/http/caller.{type Caller}
 import rookery/http/records
-import rookery/http/sessions
 import rookery/keys
+import rookery/oauth/scope
 import rookery/repo
 import rookery/syntax
 import rookery/tid
@@ -72,13 +78,13 @@ pub fn route(
 fn post(
   req: Request,
   ctx: Context,
-  handle: fn(Context, Account, Dynamic) -> Response,
+  handle: fn(Context, Caller, Dynamic) -> Response,
 ) -> Response {
   case req.method {
     http.Post -> {
-      use account <- sessions.signed_in_account(req, ctx)
+      use who <- caller.authenticate(req, ctx)
       use data <- json_body(req)
-      handle(ctx, account, data)
+      handle(ctx, who, data)
     }
     _ -> xrpc.method_not_allowed("POST")
   }
@@ -108,7 +114,7 @@ type CreateInput {
   )
 }
 
-fn create(ctx: Context, account: Account, data: Dynamic) -> Response {
+fn create(ctx: Context, who: Caller, data: Dynamic) -> Response {
   use input <- fields(data, {
     use repo <- decode.field("repo", decode.string)
     use collection <- decode.field("collection", decode.string)
@@ -125,8 +131,9 @@ fn create(ctx: Context, account: Account, data: Dynamic) -> Response {
       swap_commit:,
     ))
   })
-  use target <- own_repo(ctx, account, input.repo)
+  use target <- own_repo(ctx, caller.account(who), input.repo)
   use collection <- given(check_collection(input.collection))
+  use <- caller.require_write(who, [scope.Create], collection)
   use rkey <- given(check_optional_rkey(input.rkey))
   use record <- given(prepare(input.record, collection, input.validate))
   use swap_commit <- given(parse_cid("swapCommit", input.swap_commit))
@@ -156,7 +163,7 @@ type PutInput {
 
 /// Creates the record or replaces it. The same record again is no commit,
 /// as in the reference server.
-fn put(ctx: Context, account: Account, data: Dynamic) -> Response {
+fn put(ctx: Context, who: Caller, data: Dynamic) -> Response {
   use input <- fields(data, {
     use repo <- decode.field("repo", decode.string)
     use collection <- decode.field("collection", decode.string)
@@ -175,8 +182,9 @@ fn put(ctx: Context, account: Account, data: Dynamic) -> Response {
       swap_commit:,
     ))
   })
-  use target <- own_repo(ctx, account, input.repo)
+  use target <- own_repo(ctx, caller.account(who), input.repo)
   use collection <- given(check_collection(input.collection))
+  use <- caller.require_write(who, [scope.Create, scope.Update], collection)
   use rkey <- given(check_rkey(input.rkey))
   use record <- given(prepare(input.record, collection, input.validate))
   use expected <- given(expected_record(input.swap_record))
@@ -215,7 +223,7 @@ type DeleteInput {
 
 /// Deleting a record that is not there succeeds with no commit, as in the
 /// reference server: the answer is `{}`.
-fn delete(ctx: Context, account: Account, data: Dynamic) -> Response {
+fn delete(ctx: Context, who: Caller, data: Dynamic) -> Response {
   use input <- fields(data, {
     use repo <- decode.field("repo", decode.string)
     use collection <- decode.field("collection", decode.string)
@@ -230,8 +238,9 @@ fn delete(ctx: Context, account: Account, data: Dynamic) -> Response {
       swap_commit:,
     ))
   })
-  use target <- own_repo(ctx, account, input.repo)
+  use target <- own_repo(ctx, caller.account(who), input.repo)
   use collection <- given(check_collection(input.collection))
+  use <- caller.require_write(who, [scope.Delete], collection)
   use rkey <- given(check_rkey(input.rkey))
   use expected <- given(expected_record(input.swap_record))
   use swap_commit <- given(parse_cid("swapCommit", input.swap_commit))
@@ -271,7 +280,7 @@ type Planned {
 const write_type = "com.atproto.repo.applyWrites"
 
 /// Every write in one commit, in order, or none of them.
-fn apply(ctx: Context, account: Account, data: Dynamic) -> Response {
+fn apply(ctx: Context, who: Caller, data: Dynamic) -> Response {
   use input <- fields(data, {
     use repo <- decode.field("repo", decode.string)
     use validate <- optional("validate", decode.bool)
@@ -279,7 +288,7 @@ fn apply(ctx: Context, account: Account, data: Dynamic) -> Response {
     use swap_commit <- optional("swapCommit", decode.string)
     decode.success(ApplyInput(repo:, validate:, writes:, swap_commit:))
   })
-  use target <- own_repo(ctx, account, input.repo)
+  use target <- own_repo(ctx, caller.account(who), input.repo)
   use <- bool.guard(
     list.length(input.writes) > max_writes,
     xrpc.invalid("Too many writes. Max: " <> int.to_string(max_writes)),
@@ -287,6 +296,7 @@ fn apply(ctx: Context, account: Account, data: Dynamic) -> Response {
   use plans <- given(
     list.try_map(input.writes, fn(write) { plan(write, input.validate) }),
   )
+  use <- permitted(who, plans)
   use swap_commit <- given(parse_cid("swapCommit", input.swap_commit))
   let outcome = {
     use _conn, fresh <- transact(ctx, target, swap_commit)
@@ -308,6 +318,26 @@ fn apply(ctx: Context, account: Account, data: Dynamic) -> Response {
       ])
       |> xrpc.json
     Error(failure) -> failed(failure)
+  }
+}
+
+/// Each write's collection and action must be in an app's scopes.
+fn permitted(
+  who: Caller,
+  plans: List(Planned),
+  next: fn() -> Response,
+) -> Response {
+  case plans {
+    [] -> next()
+    [plan, ..rest] -> {
+      let #(action, collection) = case plan {
+        PlanCreate(collection:, ..) -> #(scope.Create, collection)
+        PlanUpdate(collection:, ..) -> #(scope.Update, collection)
+        PlanDelete(collection:, ..) -> #(scope.Delete, collection)
+      }
+      use <- caller.require_write(who, [action], collection)
+      permitted(who, rest, next)
+    }
   }
 }
 

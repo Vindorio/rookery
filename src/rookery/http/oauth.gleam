@@ -33,6 +33,7 @@ import rookery/context.{type Context}
 import rookery/http/authorize
 import rookery/oauth/client
 import rookery/oauth/dpop
+import rookery/oauth/proofs
 import rookery/oauth/scope
 import rookery/oauth/store
 import rookery/password
@@ -451,10 +452,6 @@ fn optional_proof(
 
 // --- DPoP ------------------------------------------------------------------------
 
-pub fn nonces(ctx: Context) -> dpop.Nonces {
-  dpop.nonces(ctx.config.secret)
-}
-
 /// The request's DPoP proof, checked, with its `jti` recorded so it works
 /// once. `path` is the endpoint's path on this server.
 fn proof(
@@ -468,7 +465,7 @@ fn proof(
       oauth_error(ctx, 400, "invalid_dpop_proof", "DPoP proof required")
     Ok(header) ->
       case
-        check_proof(
+        proofs.check(
           ctx,
           header,
           method: http.method_to_string(req.method) |> string.uppercase,
@@ -485,36 +482,6 @@ fn proof(
   }
 }
 
-/// Checks a DPoP proof for a request to `path` on this server, and records
-/// its `jti`: a proof seen before is refused.
-pub fn check_proof(
-  ctx: Context,
-  header: String,
-  method method: String,
-  path path: String,
-  access_token access_token: option.Option(String),
-) -> Result(dpop.Proof, dpop.Problem) {
-  let now = now()
-  use proof <- result.try(dpop.check(
-    header,
-    method:,
-    url: ctx.config.public_url <> path,
-    access_token:,
-    nonces: nonces(ctx),
-    now:,
-  ))
-  // A jti is remembered for as long as its proof could be accepted.
-  let until = proof.iat + dpop.max_age + 1
-  case
-    writer.write(ctx.writer, fn(conn) {
-      store.use_jti(conn, proof.jti, until, now)
-    })
-  {
-    Ok(Nil) -> Ok(proof)
-    Error(Nil) -> Error(dpop.Invalid("DPoP proof replayed"))
-  }
-}
-
 // --- helpers -----------------------------------------------------------------
 
 /// A JSON answer with the headers every OAuth answer has.
@@ -528,7 +495,7 @@ pub fn oauth_headers(response: Response, ctx: Context) -> Response {
   response
   |> cors
   |> response.set_header("cache-control", "no-store")
-  |> response.set_header("dpop-nonce", dpop.nonce(nonces(ctx), now()))
+  |> response.set_header("dpop-nonce", proofs.nonce(ctx))
 }
 
 pub fn oauth_error(
