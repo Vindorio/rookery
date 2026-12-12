@@ -233,10 +233,11 @@ pub fn a_code_is_only_for_its_account_test() {
   let ctx = support.context()
   let acme = client.create_account(ctx, "acme")
   let bravo = client.create_account(ctx, "bravo")
+  let db = support.writable(ctx)
   let assert Ok(code) =
-    email_codes.new(ctx.db, acme.did, email_codes.ConfirmEmail, 100)
+    email_codes.new(db, acme.did, email_codes.ConfirmEmail, 100)
   assert email_codes.take(
-      ctx.db,
+      db,
       email_codes.ConfirmEmail,
       code,
       for: Some(bravo.did),
@@ -245,7 +246,7 @@ pub fn a_code_is_only_for_its_account_test() {
     == Error(email_codes.WrongCode)
   // Left alone for its owner, but not usable for the other purpose.
   assert email_codes.take(
-      ctx.db,
+      db,
       email_codes.ResetPassword,
       code,
       for: None,
@@ -253,7 +254,7 @@ pub fn a_code_is_only_for_its_account_test() {
     )
     == Error(email_codes.WrongCode)
   assert email_codes.take(
-      ctx.db,
+      db,
       email_codes.ConfirmEmail,
       code,
       for: Some(acme.did),
@@ -265,20 +266,21 @@ pub fn a_code_is_only_for_its_account_test() {
 pub fn codes_expire_after_15_minutes_test() {
   let ctx = support.context()
   let session = client.create_account(ctx, "acme")
+  let db = support.writable(ctx)
   let take = fn(code, now) {
-    email_codes.take(ctx.db, email_codes.ResetPassword, code, for: None, now:)
+    email_codes.take(db, email_codes.ResetPassword, code, for: None, now:)
   }
   let assert Ok(code) =
-    email_codes.new(ctx.db, session.did, email_codes.ResetPassword, 1000)
+    email_codes.new(db, session.did, email_codes.ResetPassword, 1000)
   assert take(code, 1000 + 899) == Ok(session.did)
   let assert Ok(code) =
-    email_codes.new(ctx.db, session.did, email_codes.ResetPassword, 1000)
+    email_codes.new(db, session.did, email_codes.ResetPassword, 1000)
   assert take(code, 1000 + 900) == Error(email_codes.ExpiredCode)
   // A new code replaces the last one.
   let assert Ok(old) =
-    email_codes.new(ctx.db, session.did, email_codes.ResetPassword, 1000)
+    email_codes.new(db, session.did, email_codes.ResetPassword, 1000)
   let assert Ok(new) =
-    email_codes.new(ctx.db, session.did, email_codes.ResetPassword, 1000)
+    email_codes.new(db, session.did, email_codes.ResetPassword, 1000)
   assert take(old, 1001) == Error(email_codes.WrongCode)
   assert take(new, 1001) == Ok(session.did)
 }

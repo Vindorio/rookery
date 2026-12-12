@@ -8,6 +8,9 @@
 ////
 //// Each commit also appends its event to the event log (`rookery/events`)
 //// in that transaction, so the streams see every commit exactly once.
+////
+//// `create` and `apply` may run inside a larger transaction, such as the
+//// writer's (`rookery/writer`): then they are all or nothing within it.
 
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
@@ -93,6 +96,18 @@ pub fn open(path: String) -> Result(Connection, Error) {
   ))
   use _ <- result.try(exec(conn, schema))
   use _ <- result.map(exec(conn, events.schema))
+  conn
+}
+
+/// Opens a connection that only reads, for request processes: it refuses
+/// any write, and sees only what the writer has committed. `open` the file
+/// first, so the tables and WAL mode are there.
+pub fn open_reader(path: String) -> Result(Connection, Error) {
+  use conn <- result.try(sqlight.open(path) |> result.map_error(Database))
+  use _ <- result.map(exec(
+    conn,
+    "pragma busy_timeout = 5000; pragma query_only = true;",
+  ))
   conn
 }
 
@@ -512,6 +527,20 @@ pub fn export(conn: Connection, did: String) -> Result(BitArray, Error) {
   car.encode(root: head.commit, blocks:) |> result.map_error(Encoding)
 }
 
+/// The collections a repository holds at least one record in, in order.
+pub fn collections(
+  conn: Connection,
+  did: String,
+) -> Result(List(String), Error) {
+  sqlight.query(
+    "select distinct collection from records where did = ? order by collection",
+    on: conn,
+    with: [sqlight.text(did)],
+    expecting: decode.at([0], decode.string),
+  )
+  |> result.map_error(Database)
+}
+
 /// How many blocks the store holds for a repository.
 pub fn block_count(conn: Connection, did: String) -> Result(Int, Error) {
   sqlight.query(
@@ -602,19 +631,20 @@ fn exec(conn: Connection, sql: String) -> Result(Nil, Error) {
   sqlight.exec(sql, conn) |> result.map_error(Database)
 }
 
-/// All of `work` or none of it.
+/// All of `work` or none of it. A savepoint, so it also works inside a
+/// transaction that is already open; outside one it starts its own.
 fn transaction(
   conn: Connection,
   work: fn() -> Result(a, Error),
 ) -> Result(a, Error) {
-  use _ <- result.try(exec(conn, "begin immediate"))
+  use _ <- result.try(exec(conn, "savepoint repo_write"))
   case work() {
     Ok(value) -> {
-      use _ <- result.map(exec(conn, "commit"))
+      use _ <- result.map(exec(conn, "release repo_write"))
       value
     }
     Error(error) -> {
-      let _ = sqlight.exec("rollback", conn)
+      let _ = sqlight.exec("rollback to repo_write; release repo_write", conn)
       Error(error)
     }
   }

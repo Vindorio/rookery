@@ -7,11 +7,14 @@
 import rookery/config.{type Config}
 import rookery/keys
 import rookery/outbox
+import rookery/writer.{type Writer}
 import sqlight.{type Connection}
 
 pub type Context {
   Context(
     config: Config,
+    /// For reading only: it refuses writes, and sees only committed data.
+    /// Every write goes through `writer`.
     db: Connection,
     /// The SQLite file `db` is open on. The streams (T376) read the event
     /// log on connections of their own, so they never see a write that is
@@ -23,5 +26,8 @@ pub type Context {
     rotation_key: keys.PrivateKey,
     password_iterations: Int,
     send_email: outbox.Mailer,
+    // Records (T376): the one process that writes to the database, on a
+    // connection of its own (see `rookery/writer`).
+    writer: Writer,
   )
 }

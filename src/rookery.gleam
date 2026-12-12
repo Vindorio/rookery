@@ -22,6 +22,7 @@ import rookery/repo
 import rookery/router
 import rookery/server_key
 import rookery/vault
+import rookery/writer
 import simplifile
 import wisp
 import wisp/wisp_mist
@@ -75,7 +76,8 @@ pub fn listen(
   )
 }
 
-/// The context without a listener: the data folder and the database.
+/// The context without a listener: the data folder and the database, with
+/// the writer on one connection and the requests' reads on another.
 pub fn open(config: Config) -> Result(Context, String) {
   use _ <- result.try(
     simplifile.create_directory_all(config.data_dir)
@@ -84,14 +86,17 @@ pub fn open(config: Config) -> Result(Context, String) {
     ),
   )
   let path = config.data_dir <> "/rookery.db"
-  use db <- result.try(
+  use conn <- result.try(
     repo.open(path) |> result.replace_error("could not open " <> path),
   )
-  use _ <- result.try(accounts.setup(db))
+  use _ <- result.try(accounts.setup(conn))
   use rotation_key <- result.try(server_key.rotation_key(
-    db,
+    conn,
     vault.from_secret(config.secret),
   ))
+  use db <- result.try(
+    repo.open_reader(path) |> result.replace_error("could not open " <> path),
+  )
   Ok(Context(
     config:,
     db:,
@@ -99,6 +104,7 @@ pub fn open(config: Config) -> Result(Context, String) {
     rotation_key:,
     password_iterations: password.iterations,
     send_email: outbox.to_folder(config.data_dir),
+    writer: writer.start(conn),
   ))
 }
 

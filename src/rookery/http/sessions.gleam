@@ -24,7 +24,9 @@ import rookery/jwt
 import rookery/outbox
 import rookery/password
 import rookery/sessions as tokens
+import rookery/writer
 import rookery/xrpc
+import sqlight
 import wisp.{type Request, type Response}
 
 pub fn route(
@@ -95,7 +97,11 @@ fn create_session(req: Request, ctx: Context) -> Response {
 
 fn refresh_session(req: Request, ctx: Context) -> Response {
   use token <- bearer(req)
-  case tokens.refresh(ctx.db, issuer(ctx), token, now()) {
+  let refreshed =
+    writer.transaction(ctx.writer, fn(conn) {
+      tokens.refresh(conn, issuer(ctx), token, now())
+    })
+  case refreshed {
     Ok(#(did, pair)) ->
       case accounts.by_did(ctx.db, did) {
         Ok(account) ->
@@ -127,7 +133,11 @@ fn get_session(req: Request, ctx: Context) -> Response {
 
 fn delete_session(req: Request, ctx: Context) -> Response {
   use token <- bearer(req)
-  case tokens.revoke(ctx.db, issuer(ctx), token, now()) {
+  case
+    writer.write(ctx.writer, fn(conn) {
+      tokens.revoke(conn, issuer(ctx), token, now())
+    })
+  {
     Ok(_did) -> wisp.ok()
     Error(error) -> token_error(error)
   }
@@ -135,7 +145,7 @@ fn delete_session(req: Request, ctx: Context) -> Response {
 
 fn request_email_confirmation(req: Request, ctx: Context) -> Response {
   use account <- signed_in_account(req, ctx)
-  case email_codes.new(ctx.db, account.did, email_codes.ConfirmEmail, now()) {
+  case new_code(ctx, account.did, email_codes.ConfirmEmail) {
     Ok(code) -> {
       send(
         ctx,
@@ -167,16 +177,22 @@ fn confirm_email(req: Request, ctx: Context) -> Response {
       xrpc.error(400, "InvalidEmail", "This is not the account's email address")
     True ->
       case
-        email_codes.take(
-          ctx.db,
-          email_codes.ConfirmEmail,
-          code,
-          for: Some(account.did),
-          now: now(),
-        )
+        writer.write(ctx.writer, fn(conn) {
+          email_codes.take(
+            conn,
+            email_codes.ConfirmEmail,
+            code,
+            for: Some(account.did),
+            now: now(),
+          )
+        })
       {
         Ok(_did) ->
-          case accounts.confirm_email(ctx.db, account.did) {
+          case
+            writer.write(ctx.writer, fn(conn) {
+              accounts.confirm_email(conn, account.did)
+            })
+          {
             Ok(Nil) -> wisp.ok()
             Error(_) -> server_error("could not confirm an email address")
           }
@@ -190,9 +206,7 @@ fn request_password_reset(req: Request, ctx: Context) -> Response {
   use email <- xrpc.body(req, decode.at(["email"], decode.string))
   case accounts.by_email(ctx.db, email) {
     Ok(account) ->
-      case
-        email_codes.new(ctx.db, account.did, email_codes.ResetPassword, now())
-      {
+      case new_code(ctx, account.did, email_codes.ResetPassword) {
         Ok(code) ->
           send(
             ctx,
@@ -225,19 +239,22 @@ fn reset_password(req: Request, ctx: Context) -> Response {
     False -> bad_password()
     True ->
       case
-        email_codes.take(
-          ctx.db,
-          email_codes.ResetPassword,
-          code,
-          for: None,
-          now: now(),
-        )
+        writer.write(ctx.writer, fn(conn) {
+          email_codes.take(
+            conn,
+            email_codes.ResetPassword,
+            code,
+            for: None,
+            now: now(),
+          )
+        })
       {
         Ok(did) -> {
           let hash = password.hash(new_password, ctx.password_iterations)
           let changed = {
-            use _ <- result.try(accounts.set_password(ctx.db, did, hash))
-            tokens.revoke_all(ctx.db, did)
+            use conn <- writer.transaction(ctx.writer)
+            use _ <- result.try(accounts.set_password(conn, did, hash))
+            tokens.revoke_all(conn, did)
           }
           case changed {
             Ok(Nil) -> wisp.ok()
@@ -279,7 +296,11 @@ fn issue(
   did: String,
   next: fn(tokens.Tokens) -> Response,
 ) -> Response {
-  case tokens.issue(ctx.db, issuer(ctx), did, now()) {
+  case
+    writer.write(ctx.writer, fn(conn) {
+      tokens.issue(conn, issuer(ctx), did, now())
+    })
+  {
     Ok(pair) -> next(pair)
     Error(_) -> server_error("could not store a session")
   }
@@ -292,8 +313,20 @@ fn issuer(ctx: Context) -> tokens.Issuer {
   )
 }
 
-/// The account an access token was issued to.
-fn signed_in_account(
+/// A new email code. Asking again replaces the old code, in one step.
+fn new_code(
+  ctx: Context,
+  did: String,
+  purpose: email_codes.Purpose,
+) -> Result(String, sqlight.Error) {
+  use conn <- writer.transaction(ctx.writer)
+  email_codes.new(conn, did, purpose, now())
+}
+
+/// The account an access token was issued to: what every endpoint that
+/// needs a signed-in account starts with, record writes included. No token
+/// is 401 `AuthenticationRequired`; a bad or expired one is 400.
+pub fn signed_in_account(
   req: Request,
   ctx: Context,
   next: fn(Account) -> Response,

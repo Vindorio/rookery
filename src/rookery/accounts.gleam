@@ -6,11 +6,13 @@
 //// compared in lower case.
 
 import gleam/dynamic/decode
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import rookery/config
 import rookery/context.{type Context}
 import rookery/email_codes
+import rookery/events
 import rookery/handle
 import rookery/keys
 import rookery/password
@@ -20,6 +22,7 @@ import rookery/repo
 import rookery/sessions
 import rookery/sql
 import rookery/vault
+import rookery/writer
 import sqlight.{type Connection}
 
 pub type Account {
@@ -81,6 +84,11 @@ pub fn setup(conn: Connection) -> Result(Nil, String) {
 /// Makes an account: checks the handle, email and password, makes a
 /// signing key, registers the identity with the PLC directory and makes an
 /// empty repository. `now` is microseconds since 1970.
+///
+/// The account row goes in first, so two sign-ups for one handle cannot
+/// both reach the PLC directory. The repository and the account's
+/// `#identity` and `#account` events then go in together, in one
+/// transaction.
 pub fn create(
   ctx: Context,
   new: NewAccount,
@@ -121,19 +129,43 @@ pub fn create(
     )
   let sealed =
     vault.seal(vault.from_secret(ctx.config.secret), keys.to_bytes(key))
-  use _ <- result.try(insert(ctx.db, account, sealed))
+  use _ <- result.try(
+    writer.write(ctx.writer, fn(conn) { insert(conn, account, sealed) }),
+  )
   let made = {
     use _ <- result.try(register(ctx, did, operation))
-    repo.create(ctx.db, did:, key:, now:)
-    |> result.replace_error(Failed("could not make the repository"))
+    use conn <- writer.transaction(ctx.writer)
+    open_repository(conn, account, key)
   }
   case made {
     Ok(_) -> Ok(account)
     Error(error) -> {
-      let _ = remove(ctx.db, did)
+      let _ = writer.write(ctx.writer, fn(conn) { remove(conn, did) })
       Error(error)
     }
   }
+}
+
+/// The new account's events, in the reference server's order, and its
+/// first commit.
+fn open_repository(
+  conn: Connection,
+  account: Account,
+  key: keys.PrivateKey,
+) -> Result(Nil, CreateError) {
+  let now = account.created_at
+  let did = account.did
+  use _ <- result.try(
+    events.append_identity(conn, did:, handle: Some(account.handle), now:)
+    |> result.replace_error(Failed("could not log the new identity")),
+  )
+  use _ <- result.try(
+    events.append_account(conn, did:, active: True, status: None, now:)
+    |> result.replace_error(Failed("could not log the new account")),
+  )
+  repo.create(conn, did:, key:, now:)
+  |> result.replace(Nil)
+  |> result.replace_error(Failed("could not make the repository"))
 }
 
 pub fn by_did(conn: Connection, did: String) -> Result(Account, Nil) {
@@ -217,7 +249,9 @@ fn register(
 ) -> Result(Nil, CreateError) {
   case ctx.config.plc {
     config.StandIn ->
-      plc_standin.store(ctx.db, did, operation)
+      writer.write(ctx.writer, fn(conn) {
+        plc_standin.store(conn, did, operation)
+      })
       |> result.map_error(fn(error) {
         case error {
           plc_standin.Invalid(message) -> PlcRefused(message)

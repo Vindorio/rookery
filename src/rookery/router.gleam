@@ -6,6 +6,7 @@ import gleam/result
 import rookery/context.{type Context}
 import rookery/http/accounts
 import rookery/http/records
+import rookery/http/writes
 import rookery/xrpc
 import wisp.{type Request, type Response}
 
@@ -16,6 +17,7 @@ pub fn handle(req: Request, ctx: Context) -> Response {
   let segments = wisp.path_segments(req)
   accounts.route(req, segments, ctx)
   |> result.lazy_or(fn() { records.route(req, segments, ctx) })
+  |> result.lazy_or(fn() { writes.route(req, segments, ctx) })
   |> result.lazy_unwrap(fn() { fallback(segments) })
 }
 

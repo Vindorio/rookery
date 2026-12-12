@@ -22,6 +22,7 @@ import rookery/handle
 import rookery/http/sessions
 import rookery/plc
 import rookery/plc_standin
+import rookery/writer
 import rookery/xrpc
 import wisp.{type Request, type Response}
 
@@ -163,7 +164,11 @@ fn standin(req: Request, ctx: Context, did: String) -> Response {
       case decode.run(data, plc.decoder()) {
         Error(_) -> plc_error(400, "Not a valid operation")
         Ok(operation) ->
-          case plc_standin.store(ctx.db, did, operation) {
+          case
+            writer.write(ctx.writer, fn(conn) {
+              plc_standin.store(conn, did, operation)
+            })
+          {
             Ok(Nil) -> wisp.ok()
             Error(plc_standin.Invalid(message)) -> plc_error(400, message)
             Error(plc_standin.Exists) ->

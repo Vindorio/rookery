@@ -32,13 +32,14 @@ fn note(text: String) -> cbor.Value {
 /// A server context with one repository holding notes `a` to `e`.
 fn with_notes() -> #(Context, keys.PrivateKey) {
   let ctx = support.context()
+  let db = support.writable(ctx)
   let key = keys.generate(keys.Secp256k1)
-  let assert Ok(_) = repo.create(ctx.db, did:, key:, now: start)
+  let assert Ok(_) = repo.create(db, did:, key:, now: start)
   let writes =
     list.map(["c", "a", "e", "b", "d"], fn(rkey) {
       repo.Create(notes, rkey, note("note " <> rkey))
     })
-  let assert Ok(_) = repo.apply(ctx.db, did:, key:, writes:, now: start + 1)
+  let assert Ok(_) = repo.apply(db, did:, key:, writes:, now: start + 1)
   #(ctx, key)
 }
 
@@ -145,12 +146,13 @@ pub fn get_record_that_is_not_there_test() {
 
 pub fn record_values_come_out_as_atproto_json_test() {
   let ctx = support.context()
+  let db = support.writable(ctx)
   let key = keys.generate(keys.Secp256k1)
-  let assert Ok(_) = repo.create(ctx.db, did:, key:, now: start)
+  let assert Ok(_) = repo.create(db, did:, key:, now: start)
   let assert Ok(#(link, _)) = {
     let assert Ok(_) =
       repo.apply(
-        ctx.db,
+        db,
         did:,
         key:,
         writes: [repo.Create(notes, "target", note("target"))],
@@ -167,7 +169,7 @@ pub fn record_values_come_out_as_atproto_json_test() {
     ])
   let assert Ok(_) =
     repo.apply(
-      ctx.db,
+      db,
       did:,
       key:,
       writes: [repo.Create(notes, "mixed", value)],
@@ -308,10 +310,11 @@ pub fn get_latest_commit_test() {
 
 pub fn list_repos_and_repos_by_collection_test() {
   let #(ctx, key) = with_notes()
-  let assert Ok(_) = repo.create(ctx.db, did: other, key:, now: start)
+  let db = support.writable(ctx)
+  let assert Ok(_) = repo.create(db, did: other, key:, now: start)
   let assert Ok(_) =
     repo.apply(
-      ctx.db,
+      db,
       did: other,
       key:,
       writes: [repo.Create("io.vindor.test.other", "x", note("x"))],

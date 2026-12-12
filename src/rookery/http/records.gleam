@@ -7,6 +7,7 @@
 //// for everything else.
 ////
 //// Reads are public: anyone may read any repository, as on every PDS.
+//// Writes are in `rookery/http/writes`.
 
 import gleam/bytes_tree
 import gleam/http
@@ -14,10 +15,12 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/option
 import gleam/result
+import rookery/accounts
 import rookery/atjson
 import rookery/cbor
 import rookery/cid.{type Cid}
 import rookery/context.{type Context}
+import rookery/did_doc
 import rookery/repo
 import rookery/xrpc
 import wisp.{type Request, type Response}
@@ -30,6 +33,8 @@ pub fn route(
   case segments {
     ["xrpc", "com.atproto.repo.getRecord"] -> Ok(get(req, ctx, get_record))
     ["xrpc", "com.atproto.repo.listRecords"] -> Ok(get(req, ctx, list_records))
+    ["xrpc", "com.atproto.repo.describeRepo"] ->
+      Ok(get(req, ctx, describe_repo))
     ["xrpc", "com.atproto.sync.getRepo"] -> Ok(get(req, ctx, get_repo))
     ["xrpc", "com.atproto.sync.getLatestCommit"] ->
       Ok(get(req, ctx, get_latest_commit))
@@ -51,12 +56,14 @@ fn get(
   }
 }
 
-/// The DID a `repo` parameter names. Only DIDs for now; handles are looked
-/// up here once accounts exist.
-pub fn resolve_repo(_ctx: Context, identifier: String) -> Result(String, Nil) {
+/// The DID a `repo` parameter names: a DID as it is, or the DID of the
+/// account with that handle.
+pub fn resolve_repo(ctx: Context, identifier: String) -> Result(String, Nil) {
   case identifier {
     "did:" <> _ -> Ok(identifier)
-    _ -> Error(Nil)
+    _ ->
+      accounts.by_handle(ctx.db, identifier)
+      |> result.map(fn(account) { account.did })
   }
 }
 
@@ -121,6 +128,41 @@ fn list_records(req: Request, ctx: Context) -> Response {
       |> xrpc.json
     }
     Error(error) -> failed(error)
+  }
+}
+
+/// The account behind a repository: its handle, DID document and the
+/// collections it holds records in. Every handle is rookery's own, so it is
+/// always correct.
+fn describe_repo(req: Request, ctx: Context) -> Response {
+  use identifier <- xrpc.param(req, "repo")
+  let account = case identifier {
+    "did:" <> _ -> accounts.by_did(ctx.db, identifier)
+    _ -> accounts.by_handle(ctx.db, identifier)
+  }
+  case account {
+    Error(Nil) -> repo_not_found(identifier)
+    Ok(account) ->
+      case repo.collections(ctx.db, account.did) {
+        Ok(collections) ->
+          json.object([
+            #("handle", json.string(account.handle)),
+            #("did", json.string(account.did)),
+            #(
+              "didDoc",
+              did_doc.for_account(
+                did: account.did,
+                handle: account.handle,
+                signing_key: account.signing_key,
+                endpoint: ctx.config.public_url,
+              ),
+            ),
+            #("collections", json.array(collections, json.string)),
+            #("handleIsCorrect", json.bool(True)),
+          ])
+          |> xrpc.json
+        Error(error) -> failed(error)
+      }
   }
 }
 

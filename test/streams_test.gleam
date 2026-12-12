@@ -26,13 +26,16 @@ fn note(text: String) -> cbor.Value {
 
 fn with_repo(ctx: Context) -> keys.PrivateKey {
   let key = keys.generate(keys.Secp256k1)
-  let assert Ok(_) = repo.create(ctx.db, did:, key:, now: clock.now_micros())
+  let assert Ok(_) =
+    repo.create(support.writable(ctx), did:, key:, now: clock.now_micros())
   key
 }
 
 fn write(ctx: Context, key: keys.PrivateKey, writes: List(repo.Write)) -> Nil {
   let assert Ok(_) =
-    repo.apply(ctx.db, did:, key:, writes:, now: clock.now_micros())
+    support.write(ctx, fn(conn) {
+      repo.apply(conn, did:, key:, writes:, now: clock.now_micros())
+    })
   Nil
 }
 
