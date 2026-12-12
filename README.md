@@ -13,7 +13,7 @@ owns and can take elsewhere.
 | Part | State |
 |---|---|
 | Signed repositories (DAG-CBOR, CIDs, the MST, commits, CAR export) | built and tested |
-| Accounts and identity (`did:plc`, handles, email and password) | planned |
+| Accounts and identity (`did:plc`, handles, email and password, sessions) | built and tested |
 | Record and sync endpoints, event streams | planned |
 | Sign-in for apps (OAuth with PAR, PKCE and DPoP) | planned |
 

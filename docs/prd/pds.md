@@ -36,7 +36,7 @@ rookery, and its records live in a signed repository that it owns.
 | # | Epic | tsk | State |
 |---|---|---|---|
 | 1 | Rookery holds signed repositories | `T374` | built 2026-12-12, in review |
-| 2 | A business can create an account | `T375` | planned |
+| 2 | A business can create an account | `T375` | built 2026-12-12, in review |
 | 3 | Records go in and come out | `T376` | planned |
 | 4 | Apps sign in with a rookery account | `T377` | planned |
 | 5 | Vindor runs on its own network (in the Vindor repo) | `T378` | planned |
@@ -86,6 +86,33 @@ Config and HTTP server; the `did:plc` genesis operation signed by the server's r
 (the PLC address is a setting, and tests use a stand-in); accounts with email, handle and a
 salted PBKDF2-SHA256 password hash; signing keys sealed with AES-256-GCM; handle resolution;
 `createAccount`, `createSession`, `refreshSession`, `getSession`; email check and password reset.
+
+**Result (2026-12-12): met.** The "done when" is `done_when_test` in `test/sessions_test.gleam`:
+an account made with `createAccount` has a DID whose document, fetched from the stand-in PLC,
+names rookery's public URL and `at://<handle>`; the handle resolves through `resolveHandle`
+and `/.well-known/atproto-did`; `createSession` takes the right password and refuses a wrong
+one; a used refresh token is refused the second time.
+
+- Endpoints: `describeServer`, `resolveHandle`, `/.well-known/atproto-did`, `createAccount`,
+  `createSession`, `refreshSession`, `getSession`, `deleteSession`,
+  `requestEmailConfirmation`, `confirmEmail`, `requestPasswordReset`, `resetPassword`, and
+  the stand-in PLC at `POST`/`GET /plc/<did>` when `ROOKERY_PLC_URL` is unset.
+- The genesis operation follows the did:plc spec v0.1 as written. A test points a second
+  rookery's `ROOKERY_PLC_URL` at a first one's stand-in, so the HTTP path is exercised; no
+  test or code path reaches `plc.directory`.
+- Keys: the server's rotation key and each account's signing key are secp256k1, sealed with
+  AES-256-GCM under a key derived from `ROOKERY_SECRET_KEY`. Changing the secret stops the
+  server from starting rather than making a new rotation key.
+- Passwords: PBKDF2-SHA256, 600,000 iterations, 16-byte salt, compared with
+  `crypto:hash_equals`. A sign-in for an unknown account hashes anyway and gets the same
+  answer as a wrong password.
+- Tokens: HS256 JWTs as the reference server issues them (`at+jwt` for two hours,
+  `refresh+jwt` for 90 days with a stored id). Access tokens are not revoked by signing out;
+  they run out within two hours.
+- Email codes: ten random characters, stored as SHA-256, single use, 15 minutes. Emails go
+  to `<data_dir>/outbox/` through `context.send_email`, the hook for a real email service.
+- Not done here: rate limits (epic 4), changing a handle or moving an identity, deleting an
+  account.
 
 ### 3. Records and streams
 

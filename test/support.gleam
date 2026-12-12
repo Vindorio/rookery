@@ -8,6 +8,7 @@
 import gleam/erlang/process
 import gleam/int
 import rookery
+import rookery/clock
 import rookery/config.{type Config, Config}
 import rookery/context.{type Context, Context}
 import simplifile
@@ -52,7 +53,13 @@ pub fn serve_with(config: Config, run: fn(String, Context) -> a) -> a {
 }
 
 fn temp_dir() -> String {
-  let dir = "/tmp/rookery-test-" <> int.to_string(unique())
+  // The unique numbers start again each run, and other test runs may be
+  // going at the same time: the clock keeps their folders apart.
+  let dir =
+    "/tmp/rookery-test-"
+    <> int.to_string(clock.now_micros())
+    <> "-"
+    <> int.to_string(unique())
   let assert Ok(_) = simplifile.create_directory_all(dir)
   dir
 }
