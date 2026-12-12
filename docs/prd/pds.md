@@ -1,0 +1,108 @@
+# Rookery: an account server for Vindor's own network
+
+**Status:** epic 1 in progress (started 2026-12-12) · **Epics:** tsk `T374` to `T378`, thread
+`rookery` · **Supersedes:** the entity-only scope in `docs/plan.md` and in vindor-atproto's
+`docs/prd/entities.md` ("no logins")
+
+## Why
+
+Vindor's members and teaming ran on other people's servers: a business signed in with an
+account from another AT Protocol server (usually Bluesky's), and Vindor read everyone's
+records back from a feed Bluesky runs. A small government contractor has no such account
+and should not need one.
+
+Rookery is Vindor's own account server. A business signs up on Vindor, gets an account on
+rookery, and its records live in a signed repository that it owns.
+
+## Decisions (the owner, 2026-12-12)
+
+| Question | Decision |
+|---|---|
+| How to get there | Finish rookery as a standalone server first, then switch Vindor to it |
+| Who can be a Vindor member | Rookery accounts only; "Sign in with Bluesky" goes |
+| Identity | `did:plc`: portable, so a business can leave and keep its identity |
+| Sign-in | Email and password |
+
+## What it is
+
+- A Gleam server on Erlang, in its own repository, Apache-2.0.
+- Standard AT Protocol, so any atproto tool can resolve an account and read its repository.
+- One SQLite file for everything it stores (`sqlight`, the one native dependency).
+- Signatures and password hashing use Erlang's `crypto`, with no other native code.
+- It does not ask any outside relay to crawl it. The data is public at rookery's own address.
+
+## Epics
+
+| # | Epic | tsk | State |
+|---|---|---|---|
+| 1 | Rookery holds signed repositories | `T374` | in progress |
+| 2 | A business can create an account | `T375` | planned |
+| 3 | Records go in and come out | `T376` | planned |
+| 4 | Apps sign in with a rookery account | `T377` | planned |
+| 5 | Vindor runs on its own network (in the Vindor repo) | `T378` | planned |
+
+### 1. Signed repositories
+
+The data layer, with no server.
+
+- `rookery/cbor`: DAG-CBOR, strict in both directions.
+- `rookery/cid`, `rookery/tid`, `rookery/base32`, `rookery/base58`.
+- `rookery/keys`: secp256k1 and P-256 signatures in the low-S form atproto requires, and the
+  `did:key` form of a public key.
+- `rookery/mst`: the Merkle search tree. The tree is a pure function of the set of keys, so
+  rookery rebuilds it from the record index on each write and never edits it in place. A
+  business's repository holds tens of records, and unchanged nodes keep their CID.
+- `rookery/commit`: signed commits (version 3).
+- `rookery/store`, `rookery/car`: the SQLite block store and CAR export.
+
+**Checked from outside.** `atproto_repo` 0.1.0 (Hex, MIT, a different author) was evaluated
+on 2026-12-12. It reads CAR files, encodes and decodes DAG-CBOR, and verifies one record's
+path from a signed commit; it does not build a tree, write a CAR file, or sign. So rookery
+has its own implementation of each part, and `atproto_repo` is a test dependency only:
+rookery's bytes must equal its bytes, and every repository rookery builds in tests must
+pass its verification.
+
+**Done when:** a repository built by rookery, exported as a CAR file, passes
+`atproto_repo`'s verification (commit signature and every record's inclusion proof) after
+1,000 random writes and deletes.
+
+### 2. Accounts and identity
+
+Config and HTTP server; the `did:plc` genesis operation signed by the server's rotation key
+(the PLC address is a setting, and tests use a stand-in); accounts with email, handle and a
+salted PBKDF2-SHA256 password hash; signing keys sealed with AES-256-GCM; handle resolution;
+`createAccount`, `createSession`, `refreshSession`, `getSession`; email check and password reset.
+
+### 3. Records and streams
+
+`createRecord`, `putRecord`, `deleteRecord`, `applyWrites`; `getRecord`, `listRecords`,
+`describeRepo`; `getRepo`, `getLatestCommit`, `listRepos`, `listReposByCollection`; the event
+log and `com.atproto.sync.subscribeRepos`; a Jetstream-shaped JSON stream of the same events.
+
+### 4. Sign-in for apps
+
+The OAuth provider: metadata documents, client metadata fetch, PAR, an authorize page with
+sign-in and create-account, the token endpoint (PKCE, DPoP-bound tokens, rotating refresh
+tokens, nonces), DPoP and scope checks on every write, rate limits.
+
+### 5. Vindor switches
+
+In the Vindor repository: `docs/prd/own-network.md`.
+
+## Rules
+
+- **Public data only** in repositories. Email addresses and password hashes never leave the
+  accounts table, and signing keys are sealed at rest.
+- **Logs** may carry DIDs and handles, which are public. Never keys, tokens, passwords or
+  email addresses.
+- **The first real identity in the public PLC directory is permanent.** Tests and local runs
+  use a stand-in PLC; the real one is used only once the owner says so.
+
+## Not in this work
+
+- Moving an account away to another server (`getRepo` in epic 3 is the first half).
+- Images and files in records (blobs).
+- Checking records against lexicons on write.
+- Business entities (a DID per business, `T306`).
+- Being crawled by an outside relay. Each commit event carries the blocks that commit
+  added; the extra proof blocks a relay wants for deletions are not produced.
