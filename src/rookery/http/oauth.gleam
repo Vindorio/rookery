@@ -182,6 +182,9 @@ fn par(req: Request, ctx: Context) -> Response {
       login_hint: list.key_find(form, "login_hint")
         |> result.map(string.trim)
         |> option.from_result,
+      prompt: list.key_find(form, "prompt")
+        |> result.map(string.trim)
+        |> option.from_result,
       device: None,
       expires_at: now + store.request_lifetime,
     )

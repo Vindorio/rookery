@@ -53,6 +53,7 @@ create table if not exists oauth_requests (
   code_challenge text not null,
   dpop_jkt text not null,
   login_hint text,
+  prompt text,
   device text,
   expires_at integer not null
 ) strict;
@@ -126,6 +127,8 @@ pub type Request {
     code_challenge: String,
     dpop_jkt: String,
     login_hint: Option(String),
+    /// `prompt` from the app: `create` opens the page on the new-account form.
+    prompt: Option(String),
     /// The browser the request was first opened in.
     device: Option(String),
     expires_at: Int,
@@ -176,8 +179,8 @@ pub fn add_request(
   sql.run(
     conn,
     "insert into oauth_requests (id, client_id, redirect_uri, scope, state,
-       code_challenge, dpop_jkt, login_hint, device, expires_at)
-     values (?, ?, ?, ?, ?, ?, ?, ?, null, ?)",
+       code_challenge, dpop_jkt, login_hint, prompt, device, expires_at)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, ?)",
     [
       sqlight.text(request.id),
       sqlight.text(request.client_id),
@@ -187,6 +190,7 @@ pub fn add_request(
       sqlight.text(request.code_challenge),
       sqlight.text(request.dpop_jkt),
       sqlight.nullable(sqlight.text, request.login_hint),
+      sqlight.nullable(sqlight.text, request.prompt),
       sqlight.int(request.expires_at),
     ],
   )
@@ -249,7 +253,7 @@ pub fn take_request(
 
 const request_columns =
   "id, client_id, redirect_uri, scope, state,
-  code_challenge, dpop_jkt, login_hint, device, expires_at"
+  code_challenge, dpop_jkt, login_hint, prompt, device, expires_at"
 
 fn request_decoder() -> decode.Decoder(Request) {
   use id <- decode.field(0, decode.string)
@@ -260,8 +264,9 @@ fn request_decoder() -> decode.Decoder(Request) {
   use code_challenge <- decode.field(5, decode.string)
   use dpop_jkt <- decode.field(6, decode.string)
   use login_hint <- decode.field(7, decode.optional(decode.string))
-  use device <- decode.field(8, decode.optional(decode.string))
-  use expires_at <- decode.field(9, decode.int)
+  use prompt <- decode.field(8, decode.optional(decode.string))
+  use device <- decode.field(9, decode.optional(decode.string))
+  use expires_at <- decode.field(10, decode.int)
   decode.success(Request(
     id:,
     client_id:,
@@ -271,6 +276,7 @@ fn request_decoder() -> decode.Decoder(Request) {
     code_challenge:,
     dpop_jkt:,
     login_hint:,
+    prompt:,
     device:,
     expires_at:,
   ))

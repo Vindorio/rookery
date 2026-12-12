@@ -218,6 +218,9 @@ pub fn sign_in_and_approve_test() {
   assert !string.contains(page.body, "/oauth/authorize/create")
   assert browser.header(page, "content-security-policy") |> result.is_ok
   assert browser.header(page, "cache-control") == Ok("no-store")
+  // Not `no-referrer`: with it a real browser posts the forms with
+  // `Origin: null`, which the page refuses.
+  assert browser.header(page, "referrer-policy") == Ok("same-origin")
   let assert [device_cookie] = browser.set_cookies(page)
   assert string.contains(device_cookie, "HttpOnly")
   assert string.contains(device_cookie, "SameSite=Lax")
@@ -468,4 +471,45 @@ fn httpc_send(req: request.Request(String)) -> response.Response(String) {
     |> httpc.follow_redirects(False)
     |> httpc.dispatch(req)
   resp
+}
+
+pub fn prompt_create_opens_on_the_new_account_form_test() {
+  let ctx = support.context()
+  let page = fn(extra) {
+    let key = dpop.generate()
+    let fields = list.append(par_fields(challenge()), extra)
+    let first = par(ctx, key, None, fields)
+    let second = par(ctx, key, Some(nonce_of(first)), fields)
+    let assert Ok(request_uri) =
+      json.parse(
+        simulate.read_body(second),
+        decode.at(["request_uri"], decode.string),
+      )
+    let response =
+      simulate.request(
+        http.Get,
+        "/oauth/authorize?"
+          <> uri.query_to_string([
+          #("client_id", vindor().client_id),
+          #("request_uri", request_uri),
+        ]),
+      )
+      |> router.handle(ctx)
+    assert response.status == 200
+    simulate.read_body(response)
+  }
+  let position = fn(body, text) {
+    case string.split_once(body, text) {
+      Ok(#(before, _)) -> string.length(before)
+      Error(Nil) -> -1
+    }
+  }
+  let create = page([#("prompt", "create")])
+  assert string.contains(create, "<title>Create an account")
+  assert position(create, "/oauth/authorize/create")
+    < position(create, "/oauth/authorize/sign-in")
+  assert string.contains(create, "Already have an account? Sign in")
+  let plain = page([])
+  assert position(plain, "/oauth/authorize/sign-in")
+    < position(plain, "/oauth/authorize/create")
 }

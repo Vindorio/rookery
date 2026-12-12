@@ -187,6 +187,8 @@ fn show_sign_in(
     sign_in_error: form.sign_in_error,
     create_error: form.create_error,
     can_create: visit.request.login_hint == None,
+    create_first: visit.request.login_hint == None
+      && visit.request.prompt == Some("create"),
   ))
   |> html(ctx, visit, status)
 }
@@ -508,7 +510,10 @@ fn secure_html(body: String, status: Int) -> Response {
   )
   |> response.set_header("x-frame-options", "DENY")
   |> response.set_header("x-content-type-options", "nosniff")
-  |> response.set_header("referrer-policy", "no-referrer")
+  // Not `no-referrer`: with it a browser posts this page's forms with
+  // `Origin: null`, which `same_origin` rightly refuses. `same-origin` sends
+  // the referrer, which holds the request URI, only back to this server.
+  |> response.set_header("referrer-policy", "same-origin")
 }
 
 // --- cookies and CSRF ----------------------------------------------------------

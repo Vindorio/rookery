@@ -37,6 +37,8 @@ pub type SignIn {
     /// Whether to offer a new account: not when the app asked for one
     /// that exists.
     can_create: Bool,
+    /// The app asked for `prompt=create`: the new-account form comes first.
+    create_first: Bool,
   )
 }
 
@@ -52,28 +54,35 @@ pub fn sign_in(view: SignIn) -> String {
       <> "</strong>.</p>"
     None -> ""
   }
-  layout(
-    "Sign in",
-    app_line(view.app)
-      <> hint
-      <> "<section aria-labelledby=\"sign-in\"><h2 id=\"sign-in\">Sign in</h2>"
-      <> problem(view.sign_in_error)
-      <> "<form method=\"post\" action=\"/oauth/authorize/sign-in\">"
-      <> hidden(view.hidden)
-      <> field(
+  let sign_in_heading = case view.create_first {
+    True -> "Already have an account? Sign in"
+    False -> "Sign in"
+  }
+  let sign_in_form =
+    "<section aria-labelledby=\"sign-in\"><h2 id=\"sign-in\">"
+    <> sign_in_heading
+    <> "</h2>"
+    <> problem(view.sign_in_error)
+    <> "<form method=\"post\" action=\"/oauth/authorize/sign-in\">"
+    <> hidden(view.hidden)
+    <> field(
       "identifier",
       "Email or handle",
       "text",
       view.identifier,
       "username",
     )
-      <> field("password", "Password", "password", "", "current-password")
-      <> "<button type=\"submit\">Sign in</button></form></section>"
-      <> case view.can_create {
-      True -> create_form(view)
-      False -> ""
-    },
-  )
+    <> field("password", "Password", "password", "", "current-password")
+    <> "<button type=\"submit\">Sign in</button></form></section>"
+  let create = case view.can_create {
+    True -> create_form(view)
+    False -> ""
+  }
+  let #(title, forms) = case view.create_first && view.can_create {
+    True -> #("Create an account", create <> sign_in_form)
+    False -> #("Sign in", sign_in_form <> create)
+  }
+  layout(title, app_line(view.app) <> hint <> forms)
 }
 
 fn create_form(view: SignIn) -> String {
